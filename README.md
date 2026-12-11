@@ -74,6 +74,12 @@ This option is free and stays up permanently.
   - You can change the amount. A smaller amount is recorded as a partial payment. A larger amount automatically pays the following months in advance.
   - Typing an amount pays off the oldest selected month first.
   - The app warns you about possible duplicate payments: the same reference, or the same amount within 3 days.
+- **Quarterly or other payment schedules**
+  - When adding or editing a property, choose how often rent is paid: **Monthly**, **Quarterly**, **6 months** or **Yearly**.
+  - Enter the rent **per payment** (for example the quarterly amount). Set the first payment month and whether rent is paid in advance or at the end of each period.
+  - The whole period is due on one date. Receive Rent pre-fills the full amount and selects all its months.
+  - Reminders, the dashboard and reports count each payment in the month it is due.
+  - The frequency can be changed until the first payment is recorded.
 - **Share on WhatsApp**
   - The **Share on WhatsApp** button appears right after you record a payment. It is also on each payment's details screen, and under Shares → Share.
   - You see a preview first. **Image** is the default. **PDF** and **Text** are also available.
@@ -159,5 +165,5 @@ tests/                Unit tests (node --test) and the browser end-to-end script
 
 - Money is stored as whole piasters, so no floating-point rounding can creep into calculations.
 - After you change any file, run `node tools/build-sw.mjs` before uploading. It refreshes the offline cache version, so installed copies update.
-- `npm test` runs 29 unit tests of the financial core.
+- `npm test` runs 30 unit tests of the financial core.
 - `tests/e2e.mjs` runs a full browser walkthrough using Playwright.

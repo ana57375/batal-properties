@@ -523,3 +523,90 @@ test('distribution statements: payment, month (per property), year, range, prope
   assert.equal(empty.total, 0);
   assert.match(statementText(empty), /No rent was received/);
 });
+
+/* ---------------- quarterly / non-monthly payment schedules ---------------- */
+import {
+  periodStartOf, chargeDueDate, currentRent as currentPayment, frequencyOf, rentLabel,
+} from '../js/core/rent.js';
+import { propertySnapshot } from '../js/core/ledger.js';
+
+test('quarterly tenant: exact monthly split, shared due date, full-quarter default, metrics by due month', () => {
+  const today = '2026-12-11';
+  const q = makeProperty({
+    name: 'Quarterly Villa', frequency: 3, periodStart: '2026-12', dueTiming: 'start', trackingStart: '2026-12', dueDay: 1,
+    rentHistory: [{ id: 'q', amount: 3000000, effectiveFrom: '2026-12', kind: 'initial', createdAt: 'x' }],
+    increase: { type: 'percent', value: 1000, nextDate: '2027-03-01', mode: 'manual' },
+  });
+  assert.equal(frequencyOf(q), 3);
+  assert.equal(rentLabel(q), 'Rent per quarter');
+  assert.equal(currentPayment(q, today), 3000000);
+  assert.equal(periodStartOf(q, '2027-02'), '2026-12');
+  assert.equal(periodStartOf(q, '2026-11'), '2026-09');
+  assert.equal(chargeDueDate(q, '2027-01'), '2026-12-01');
+  assert.equal(chargeDueDate(q, '2027-03'), '2027-03-01');
+  assert.deepEqual(['2026-12', '2027-01', '2027-02'].map((m) => rentForMonth(q, m)), [1000000, 1000000, 1000000]);
+  const odd = { ...q, rentHistory: [{ id: 'o', amount: 2500000, effectiveFrom: '2026-12', kind: 'initial', createdAt: 'x' }] };
+  const parts = ['2026-12', '2027-01', '2027-02'].map((m) => rentForMonth(odd, m));
+  assert.deepEqual(parts, [833334, 833333, 833333]);
+  assert.equal(parts.reduce((a, b) => a + b, 0), 2500000, 'quarter amount reconciles exactly');
+
+  // Whole quarter is due (and overdue) on 1 Dec; Receive pre-selects all three months
+  const before = propertyLedger(q, [], today);
+  assert.equal(before.totals.outstanding, 3000000);
+  assert.equal(before.totals.overdue, 3000000);
+  const opts = monthOptions(q, [], today, { futureMonths: 6 });
+  const sel = defaultSelection(opts);
+  assert.deepEqual(sel, ['2026-12', '2027-01', '2027-02']);
+  assert.equal(opts.filter((o) => sel.includes(o.key)).reduce((s, o) => s + o.outstanding, 0), 3000000);
+  let snap = propertySnapshot(q, [], today);
+  assert.equal(snap.status, 'unpaid');
+
+  const state0 = { properties: [q], payments: [], transfers: [] };
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2026-12' }, today).expected, 3000000);
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-01' }, today).expected, 0);
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-03' }, today).expected, 3000000);
+
+  const pay = makePayment(q, [], 3000000, sel, today, today);
+  assert.equal(paymentLateness(pay, q, 0), 10);
+  const after = propertyLedger(q, [pay], today);
+  assert.equal(after.totals.outstanding, 0);
+  snap = propertySnapshot(q, [pay], '2027-01-20');
+  assert.equal(snap.status, 'paid', 'still shows paid in the middle of the quarter');
+  assert.equal(propertyLedger(q, [pay], '2027-01-20').totals.overdue, 0, 'no false overdue months');
+  const year = computePeriodMetrics({ properties: [q], payments: [pay], transfers: [] }, { type: 'year', year: 2026 }, today);
+  assert.equal(year.expected, 3000000);
+  assert.equal(year.collected, 3000000);
+
+  // Increase applies per payment, from the first period due on/after the increase date
+  const inc = upcomingIncrease(q, today);
+  assert.equal(inc.effectiveMonth, '2027-03');
+  assert.equal(inc.fromAmount, 3000000);
+  assert.equal(inc.toAmount, 3300000);
+  const midInc = upcomingIncrease({ ...q, increase: { ...q.increase, nextDate: '2027-01-15' } }, today);
+  assert.equal(midInc.effectiveMonth, '2027-03', 'mid-quarter increase starts with the next quarter');
+  const raised = applyIncrease(q, { date: '2027-03-01' });
+  assert.equal(rentForMonth(raised, '2027-02'), 1000000);
+  assert.equal(rentForMonth(raised, '2027-03'), 1100000);
+
+  // Paid at the end of the period: nothing due in December
+  const endQ = { ...q, dueTiming: 'end' };
+  assert.equal(chargeDueDate(endQ, '2026-12'), '2027-02-01');
+  assert.equal(propertyLedger(endQ, [], today).totals.outstanding, 0);
+  assert.equal(computePeriodMetrics({ properties: [endQ], payments: [], transfers: [] }, { type: 'month', month: '2027-02' }, today).expected, 3000000);
+
+  // One reminder for the next quarterly payment, calendar repeats every 3 months
+  const rem = computeReminders({ properties: [q], payments: [pay], transfers: [] }, '2027-02-27', settings);
+  const due = rem.filter((r) => r.type === 'due');
+  assert.equal(due.length, 1);
+  assert.equal(due[0].amount, 3000000);
+  assert.match(due[0].detail, /Mar – May 2027/);
+  const { text } = buildCalendar({ properties: [q], settings, today, now: new Date('2026-12-11T10:00:00Z') });
+  assert.ok(text.includes('RRULE:FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=1'));
+  assert.ok(text.includes('DTSTART;VALUE=DATE:20270301'));
+  assert.ok(text.includes('Rent per quarter'));
+
+  // Monthly report shows the whole quarter in its due month
+  const rep = buildReport('monthly', { properties: [q], payments: [pay], transfers: [] }, settings, { month: '2026-12', propertyId: 'all' }, today);
+  assert.equal(rep.sections[0].rows[0].expected, 3000000);
+  assert.equal(rep.sections[0].rows[0].status, 'Paid');
+});

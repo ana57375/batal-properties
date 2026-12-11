@@ -9,7 +9,9 @@ import { formatMonth, formatDate, todayISO, monthOf } from '../core/dates.js';
 import {
   monthOptions, defaultSelection, propertySnapshot, findPossibleDuplicates, OPENING,
 } from '../core/ledger.js';
-import { currentRent, typeLabel } from '../core/rent.js';
+import {
+  currentRent, typeLabel, perLabel, frequencyOf, frequencyLabel, chargeDueDate,
+} from '../core/rent.js';
 import { memberLabel } from '../core/shares.js';
 import { propAvatar, statusPill, memberAvatar } from './components.js';
 import { openShareDistribution } from './shareDistribution.js';
@@ -71,7 +73,7 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
         ${list.map(({ p, snap }) => `
           <button class="row with-icon" data-pick="${esc(p.id)}" style="min-height:64px">
             ${propAvatar(p.type).replace('prop-avatar', 'prop-avatar" style="width:36px;height:36px;font-size:19px;border-radius:10px')}
-            <div class="row-main"><div class="row-title" style="font-weight:600">${esc(p.name)}</div><div class="row-sub">${esc(p.tenantName || typeLabel(p.type))} · ${esc(formatMoney(currentRent(p, today)))}/mo</div></div>
+            <div class="row-main"><div class="row-title" style="font-weight:600">${esc(p.name)}</div><div class="row-sub">${esc(p.tenantName || typeLabel(p.type))} · ${esc(formatMoney(currentRent(p, today)))}${esc(perLabel(p))}</div></div>
             <div class="row-value">${snap.outstanding ? `<span class="amt" style="color:${snap.overdue ? 'var(--red)' : 'var(--label)'}">${esc(formatMoney(snap.outstanding))}</span><div class="small muted">${snap.overdue ? 'overdue' : 'due'}</div>` : statusPill('paid')}</div>
           </button>`).join('')}
       </div>`);
@@ -88,7 +90,7 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
       s.method = last?.method || 'bank';
     }
     const p = property();
-    s.options = monthOptions(p, store.getState().payments, today, { excludePaymentId: editing?.id || null, futureMonths: 6, graceDays: grace });
+    s.options = monthOptions(p, store.getState().payments, today, { excludePaymentId: editing?.id || null, futureMonths: Math.max(6, frequencyOf(p) * 2), graceDays: grace });
     const valid = new Set(s.options.map((o) => o.key));
     const preset = (presetKeys || []).filter((k) => valid.has(k));
     s.selected = new Set(preset.length ? preset : defaultSelection(s.options));
@@ -115,7 +117,7 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
       const on = s.selected.has(o.key);
       const state = o.outstanding === 0 ? 'paid' : o.overdue ? 'overdue' : '';
       const sub = o.outstanding === 0 ? 'Paid' : o.paid > 0 ? `${formatMoney(o.outstanding, { currency: false })} left` : formatMoney(o.outstanding, { currency: false });
-      const isFuture = o.month && o.month > monthOf(today);
+      const isFuture = o.month && monthOf(o.due) > monthOf(today);
       return `<button class="chip ${on ? 'on' : ''} ${state}" data-key="${esc(o.key)}">
         <div class="c-top">${on ? icon('checkCircle') : ''}${esc(keyLabel(o.key))}</div>
         <div class="c-sub">${esc(sub)}${o.overdue ? ' · late' : isFuture && o.outstanding ? ' · advance' : ''}</div>
@@ -130,7 +132,7 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
     sheet.setBody(`
       <div class="list"><div class="row with-icon">
         ${propAvatar(p.type).replace('prop-avatar', 'prop-avatar" style="width:36px;height:36px;font-size:19px;border-radius:10px')}
-        <div class="row-main"><div class="row-title" style="font-weight:600">${esc(p.name)}</div><div class="row-sub">${esc(p.tenantName || typeLabel(p.type))} · due day ${p.dueDay}</div></div>
+        <div class="row-main"><div class="row-title" style="font-weight:600">${esc(p.name)}</div><div class="row-sub">${esc(p.tenantName || typeLabel(p.type))} · ${frequencyOf(p) > 1 ? `${esc(frequencyLabel(p))} · ` : ''}due day ${p.dueDay}</div></div>
         ${canChange ? '<button class="link-btn" data-change>Change</button>' : ''}
       </div></div>
 
@@ -188,7 +190,7 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
     const parts = res.allocations.map((a) => {
       const o = s.options.find((x) => x.key === a.key);
       const outstanding = o ? o.outstanding : null;
-      const tag = outstanding !== null && a.amount < outstanding ? ' (partial)' : a.key !== OPENING && a.key > monthOf(today) ? ' (advance)' : '';
+      const tag = outstanding !== null && a.amount < outstanding ? ' (partial)' : a.key !== OPENING && monthOf(chargeDueDate(p, a.key)) > monthOf(today) ? ' (advance)' : '';
       return `<b>${esc(keyLabel(a.key))}</b> ${esc(formatMoney(a.amount))}${tag}`;
     });
     let extra = '';

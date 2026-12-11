@@ -2,7 +2,9 @@
 import {
   addMonths, addDays, diffDays, dueDateFor, monthOf, monthRange, monthsOfYear, yearOf, isMonthKey,
 } from './dates.js';
-import { rentForMonth, lastChargeMonth } from './rent.js';
+import {
+  rentForMonth, lastChargeMonth, chargeDueDate, frequencyOf, periodMonths,
+} from './rent.js';
 
 export const OPENING = 'opening';
 
@@ -52,7 +54,7 @@ export function chargesForProperty(property, throughMonth, { includeOpening = tr
       key: month,
       month,
       label: month,
-      due: dueDateFor(month, property.dueDay),
+      due: chargeDueDate(property, month),
       expected: rentForMonth(property, month),
     });
   }
@@ -68,15 +70,24 @@ export function chargeStatus(expected, paid) {
 
 /**
  * Full ledger for one property.
- * options.throughMonth - last month to include (default: today's month)
+ * options.throughMonth - include rent months up to this month (by rent month)
+ * options.dueThrough   - include everything due up to the end of this month (default: today's month)
  * options.graceDays    - days after due date before a charge counts as overdue
  * options.excludePaymentId - ignore one payment (used when editing it)
  */
 export function propertyLedger(property, allPayments, today, options = {}) {
-  const { throughMonth = monthOf(today), graceDays = 0, excludePaymentId = null } = options;
+  const { throughMonth = null, dueThrough = null, graceDays = 0, excludePaymentId = null } = options;
+  let generateThrough = throughMonth;
+  let dueLimit = null;
+  if (!throughMonth) {
+    dueLimit = dueThrough || monthOf(today);
+    generateThrough = addMonths(dueLimit, frequencyOf(property) - 1);
+  }
   const payments = paymentsFor(property.id, allPayments, excludePaymentId);
   const alloc = allocationTotals(payments);
-  const charges = chargesForProperty(property, throughMonth).map((c) => {
+  const raw = chargesForProperty(property, generateThrough);
+  const inScope = dueLimit ? raw.filter((c) => c.key === OPENING || monthOf(c.due) <= dueLimit) : raw;
+  const charges = inScope.map((c) => {
     const paid = alloc.get(c.key) || 0;
     const outstanding = Math.max(0, c.expected - paid);
     const overdueDate = addDays(c.due, graceDays);
@@ -134,9 +145,12 @@ export function monthOptions(property, allPayments, today, { excludePaymentId = 
   return ledger.charges.filter((c) => c.outstanding > 0 || (c.month && c.month >= current));
 }
 
+/** Oldest unpaid charge — together with every other unpaid month due the same day (a whole quarter, for example). */
 export function defaultSelection(options) {
   const first = options.find((o) => o.outstanding > 0);
-  return first ? [first.key] : options.length ? [options[0].key] : [];
+  if (!first) return options.length ? [options[0].key] : [];
+  if (first.key === OPENING) return [OPENING];
+  return options.filter((o) => o.outstanding > 0 && o.key !== OPENING && o.due === first.due).map((o) => o.key);
 }
 
 function keySort(a, b) {
@@ -229,7 +243,7 @@ export function paymentLateness(payment, property, graceDays = 0) {
   for (const a of payment.allocations || []) {
     let due;
     if (a.key === OPENING) due = dueDateFor(addMonths(property.trackingStart, -1), property.dueDay);
-    else if (isMonthKey(a.key)) due = dueDateFor(a.key, property.dueDay);
+    else if (isMonthKey(a.key)) due = chargeDueDate(property, a.key);
     else continue;
     const late = diffDays(due, payment.receivedDate);
     if (late > graceDays && late > worst) worst = late;
@@ -287,8 +301,9 @@ export function computePeriodMetrics(state, period, today, { graceDays = 0, meId
   let expected = 0;
   let collected = 0;
   for (const property of properties) {
-    const ledger = propertyLedger(property, payments, today, { throughMonth: maxMonth, graceDays });
-    const charges = ledger.charges.filter((c) => (c.key === OPENING ? includeOpening : monthSet.has(c.key)));
+    const ledger = propertyLedger(property, payments, today, { dueThrough: maxMonth, graceDays });
+    // Charges count in the month they are due (a quarterly payment counts in its due month).
+    const charges = ledger.charges.filter((c) => (c.key === OPENING ? includeOpening : monthSet.has(monthOf(c.due))));
     if (charges.length === 0) continue;
     if (property.archived && !charges.some((c) => c.expected > 0)) continue;
     const pe = charges.reduce((s, c) => s + c.expected, 0);
@@ -352,10 +367,11 @@ export function monthlySeries(state, year, today, { graceDays = 0 } = {}) {
   const rows = months.map((m) => ({ month: m, expected: 0, collected: 0, received: 0 }));
   const idx = new Map(months.map((m, i) => [m, i]));
   for (const property of state.properties) {
-    const ledger = propertyLedger(property, state.payments, today, { throughMonth: `${year}-12`, graceDays });
+    const ledger = propertyLedger(property, state.payments, today, { dueThrough: `${year}-12`, graceDays });
     for (const c of ledger.charges) {
-      if (c.key === OPENING || !idx.has(c.key)) continue;
-      const r = rows[idx.get(c.key)];
+      const dm = monthOf(c.due);
+      if (c.key === OPENING || !idx.has(dm)) continue;
+      const r = rows[idx.get(dm)];
       r.expected += c.expected;
       r.collected += Math.min(c.paid, c.expected);
     }
@@ -384,7 +400,15 @@ export function yearlySeries(state, today) {
 export function propertySnapshot(property, payments, today, { graceDays = 0 } = {}) {
   const ledger = propertyLedger(property, payments, today, { graceDays });
   const current = monthOf(today);
-  const currentCharge = ledger.charges.find((c) => c.key === current) || null;
+  // Status of the current payment period (the current month for monthly tenants).
+  const periodKeys = new Set(periodMonths(property, current));
+  const periodLedger = propertyLedger(property, payments, today, { throughMonth: addMonths(current, frequencyOf(property) - 1), graceDays });
+  const periodCharges = periodLedger.charges.filter((c) => periodKeys.has(c.key));
+  const pe = periodCharges.reduce((s, c) => s + c.expected, 0);
+  const pp = periodCharges.reduce((s, c) => s + Math.min(c.paid, c.expected), 0);
+  const currentCharge = periodCharges.length
+    ? { ...periodCharges[0], expected: pe, paid: pp, outstanding: pe - pp, status: chargeStatus(pe, pp), overdue: periodCharges.some((c) => c.overdue) }
+    : null;
   let nextDue = null;
   const unpaid = ledger.charges.find((c) => c.outstanding > 0);
   if (unpaid) nextDue = unpaid;

@@ -3,7 +3,9 @@ import { esc, moneySmall } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { formatDate } from '../core/dates.js';
 import { propertySnapshot } from '../core/ledger.js';
-import { currentRent, upcomingIncrease, typeLabel } from '../core/rent.js';
+import {
+  currentRent, upcomingIncrease, typeLabel, shortRentLabel, frequencyOf, frequencyLabel,
+} from '../core/rent.js';
 import {
   page, statusPill, emptyState, propAvatar, rerenderView,
 } from './components.js';
@@ -20,12 +22,12 @@ export function propertyCard(p, state, settings, today) {
         ${propAvatar(p.type)}
         <div class="row-main">
           <div class="prop-name">${esc(p.name)}</div>
-          <div class="prop-tenant">${esc(p.tenantName || 'No tenant name')} · ${esc(typeLabel(p.type))}</div>
+          <div class="prop-tenant">${esc(p.tenantName || 'No tenant name')} · ${esc(typeLabel(p.type))}${frequencyOf(p) > 1 ? ` · ${esc(frequencyLabel(p))}` : ''}</div>
         </div>
         ${status}
       </div>
       <div class="prop-grid">
-        <div><div class="k">Monthly rent</div><div class="v">${moneySmall(currentRent(p, today))}</div></div>
+        <div><div class="k">${esc(shortRentLabel(p))}</div><div class="v">${moneySmall(currentRent(p, today))}</div></div>
         <div><div class="k">Outstanding</div><div class="v ${snap.outstanding ? (snap.overdue ? 'red' : '') : 'green'}">${snap.outstanding ? moneySmall(snap.outstanding) : (snap.credit ? `${moneySmall(snap.credit)} ahead` : 'None')}</div></div>
         <div><div class="k">Next increase</div><div class="v">${inc ? (inc.pending ? '<span style="color:var(--orange)">Confirm</span>' : esc(formatDate(inc.date))) : '—'}</div></div>
       </div>

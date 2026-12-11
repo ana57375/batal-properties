@@ -1,7 +1,7 @@
 // Rent schedule and annual increase logic for a single property (pure functions).
-import { applyBasisPoints } from './money.js';
+import { applyBasisPoints, splitByWeights } from './money.js';
 import {
-  addMonths, addYears, diffDays, dueDateFor, monthOf, isISODate, isMonthKey,
+  addMonths, addYears, diffDays, dueDateFor, monthOf, isISODate, isMonthKey, monthDiff, monthRange,
 } from './dates.js';
 
 export const PROPERTY_TYPES = [
@@ -23,8 +23,71 @@ export function sortedHistory(property) {
   });
 }
 
-/** Monthly rent applicable to a given month. Months before the first entry use the first amount. */
-export function rentForMonth(property, month) {
+/* ---------------- Payment frequency ----------------
+ * Rent amounts in the history are per payment: per month for monthly tenants,
+ * per quarter for quarterly tenants, and so on. Charges are still tracked month by month
+ * (the payment amount is split exactly across the months of its period), and every month
+ * of a period shares the period's due date.
+ */
+export const FREQUENCIES = [
+  { months: 1, label: 'Monthly', rentLabel: 'Monthly rent', per: '/month', short: 'month' },
+  { months: 3, label: 'Quarterly', rentLabel: 'Rent per quarter', per: '/quarter', short: 'quarter' },
+  { months: 6, label: 'Every 6 months', rentLabel: 'Rent per 6 months', per: '/6 months', short: '6 months' },
+  { months: 12, label: 'Yearly', rentLabel: 'Yearly rent', per: '/year', short: 'year' },
+];
+
+export function frequencyOf(property) {
+  const f = Number(property?.frequency) || 1;
+  return [1, 3, 6, 12].includes(f) ? f : 1;
+}
+
+function freqInfo(property) {
+  return FREQUENCIES.find((x) => x.months === frequencyOf(property));
+}
+
+export function rentLabel(property) {
+  return freqInfo(property).rentLabel;
+}
+
+export function shortRentLabel(property) {
+  return { 1: 'Monthly rent', 3: 'Quarterly rent', 6: '6-month rent', 12: 'Yearly rent' }[frequencyOf(property)];
+}
+
+export function perLabel(property) {
+  return freqInfo(property).per;
+}
+
+export function frequencyLabel(property) {
+  return freqInfo(property).label;
+}
+
+/** First month of the payment period that contains `month`. */
+export function periodStartOf(property, month) {
+  const f = frequencyOf(property);
+  if (f === 1) return month;
+  const anchor = isMonthKey(property.periodStart) ? property.periodStart : property.trackingStart;
+  const k = Math.floor(monthDiff(anchor, month) / f);
+  return addMonths(anchor, k * f);
+}
+
+export function periodMonths(property, month) {
+  const start = periodStartOf(property, month);
+  return monthRange(start, addMonths(start, frequencyOf(property) - 1));
+}
+
+/** Month in which the period's payment is due (start of period = in advance, or its last month). */
+export function periodDueMonth(property, month) {
+  const start = periodStartOf(property, month);
+  return property.dueTiming === 'end' ? addMonths(start, frequencyOf(property) - 1) : start;
+}
+
+/** Due date of a rent month (all months of a payment period share one due date). */
+export function chargeDueDate(property, month) {
+  return dueDateFor(periodDueMonth(property, month), property.dueDay);
+}
+
+/** Payment amount (per payment period) effective in a month. Months before the first entry use the first amount. */
+export function paymentAmountAt(property, month) {
   const hist = sortedHistory(property);
   if (hist.length === 0) return 0;
   let amount = hist[0].amount;
@@ -35,14 +98,29 @@ export function rentForMonth(property, month) {
   return amount;
 }
 
-export function currentRent(property, today) {
-  return rentForMonth(property, monthOf(today));
+/** Rent charged for one month. For non-monthly payments the period amount is split exactly over its months. */
+export function rentForMonth(property, month) {
+  const f = frequencyOf(property);
+  if (f === 1) return paymentAmountAt(property, month);
+  const start = periodStartOf(property, month);
+  const parts = splitByWeights(paymentAmountAt(property, start), Array(f).fill(1));
+  return parts[monthDiff(start, month)];
 }
 
-/** First rent month whose due date falls on or after the given date. */
+/** Current payment amount (per month, quarter, … depending on the frequency). */
+export function currentRent(property, today) {
+  return paymentAmountAt(property, periodStartOf(property, monthOf(today)));
+}
+
+/** First rent month (period start) whose due date falls on or after the given date. */
 export function effectiveMonthForDate(property, iso) {
-  const m = monthOf(iso);
-  return dueDateFor(m, property.dueDay) >= iso ? m : addMonths(m, 1);
+  const f = frequencyOf(property);
+  let m = periodStartOf(property, monthOf(iso));
+  for (let i = 0; i < 3; i += 1) {
+    if (dueDateFor(periodDueMonth(property, m), property.dueDay) >= iso) return m;
+    m = addMonths(m, f);
+  }
+  return m;
 }
 
 /** Amount after one contractual increase step. */
@@ -65,7 +143,7 @@ export function upcomingIncrease(property, today) {
   if (!hasIncrease(property)) return null;
   const date = property.increase.nextDate;
   const effectiveMonth = effectiveMonthForDate(property, date);
-  const fromAmount = rentForMonth(property, effectiveMonth);
+  const fromAmount = paymentAmountAt(property, effectiveMonth);
   const toAmount = increasedAmount(fromAmount, property.increase);
   return {
     date,
@@ -121,7 +199,7 @@ export function applyIncrease(property, { date, newAmount, note = '', nowIso = n
   const inc = upcomingIncrease(property, date || property.increase?.nextDate);
   const effDate = date || property.increase.nextDate;
   const effectiveFrom = effectiveMonthForDate(property, effDate);
-  const fromAmount = rentForMonth(property, effectiveFrom);
+  const fromAmount = paymentAmountAt(property, effectiveFrom);
   const toAmount = Number.isInteger(newAmount) ? newAmount : (inc ? increasedAmount(fromAmount, property.increase) : fromAmount);
   const entry = {
     id: newId(),
@@ -181,7 +259,7 @@ export function addRentChange(property, { amount, effectiveFrom, note = '', nowI
   const entry = {
     id: newId(),
     amount,
-    previousAmount: rentForMonth(property, effectiveFrom),
+    previousAmount: paymentAmountAt(property, effectiveFrom),
     effectiveFrom,
     kind: 'change',
     note,

@@ -6,7 +6,9 @@ import {
 import {
   propertyLedger, isActivePayment, OPENING, monthlySeries, yearlySeries,
 } from './ledger.js';
-import { sortedHistory, upcomingIncrease, typeLabel, currentRent } from './rent.js';
+import {
+  sortedHistory, upcomingIncrease, typeLabel, currentRent, rentLabel, frequencyLabel,
+} from './rent.js';
 import {
   memberBalances, memberLabel, memberStatement, memberByProperty, memberMonthly, shareFraction, sharePercent, sharesOf, OTHERS_ID,
 } from './shares.js';
@@ -65,8 +67,16 @@ function monthlyReport(state, settings, f, today) {
   const rows = [];
   const tot = { expected: 0, collected: 0, outstanding: 0, received: 0 };
   for (const p of props) {
-    const ledger = propertyLedger(p, state.payments, today, { throughMonth: month, graceDays: grace });
-    const c = ledger.charges.find((x) => x.key === month);
+    const ledger = propertyLedger(p, state.payments, today, { dueThrough: month, graceDays: grace });
+    // Everything due in this month (several months for a quarterly payment).
+    const due = ledger.charges.filter((x) => x.key !== OPENING && monthOf(x.due) === month);
+    const c = due.length ? {
+      due: due[0].due,
+      expected: due.reduce((s, x) => s + x.expected, 0),
+      paid: due.reduce((s, x) => s + Math.min(x.paid, x.expected), 0),
+      outstanding: due.reduce((s, x) => s + x.outstanding, 0),
+    } : null;
+    if (c) c.status = c.paid >= c.expected ? 'paid' : c.paid > 0 ? 'partial' : 'unpaid';
     const received = state.payments
       .filter((x) => isActivePayment(x) && x.propertyId === p.id && monthOf(x.receivedDate) === month)
       .reduce((s, x) => s + x.amount, 0);
@@ -184,10 +194,9 @@ function statementReport(state, settings, f, today) {
   const from = f.from || p.trackingStart;
   const to = f.to || monthOf(today);
   const { fromDate, toDate } = rangeDates(from, to);
-  const ledger = propertyLedger(p, state.payments, today, { throughMonth: to > monthOf(today) ? to : monthOf(today) });
+  const ledger = propertyLedger(p, state.payments, today, { dueThrough: to > monthOf(today) ? to : monthOf(today) });
   const lines = [];
   for (const c of ledger.charges) {
-    if (c.key !== OPENING && c.key > to) continue;
     lines.push({ date: c.due, sort: 0, description: c.key === OPENING ? 'Previous outstanding balance' : `Rent ${formatMonth(c.month)}`, charge: c.expected, payment: 0 });
   }
   for (const pay of ledger.payments) {
@@ -220,7 +229,8 @@ function statementReport(state, settings, f, today) {
   r.summary = [
     { label: 'Tenant', value: p.tenantName || '—', type: 'text' },
     { label: 'Type', value: typeLabel(p.type), type: 'text' },
-    { label: 'Current monthly rent', value: currentRent(p, today), type: 'money' },
+    { label: `Current ${rentLabel(p).toLowerCase()}`, value: currentRent(p, today), type: 'money' },
+    { label: 'Paid', value: frequencyLabel(p), type: 'text' },
     { label: 'Opening balance', value: opening, type: 'money' },
     { label: 'Rent charged', value: charges, type: 'money' },
     { label: 'Payments received', value: paymentsSum, type: 'money' },
@@ -445,10 +455,11 @@ function expectedReport(state, settings, f, today) {
   const rows = months.map((m) => ({ month: m, expected: 0, collected: 0 }));
   const idx = new Map(months.map((m, i) => [m, i]));
   for (const p of props) {
-    const ledger = propertyLedger(p, state.payments, today, { throughMonth: to });
+    const ledger = propertyLedger(p, state.payments, today, { dueThrough: to });
     for (const c of ledger.charges) {
-      if (!idx.has(c.key)) continue;
-      const row = rows[idx.get(c.key)];
+      const dm = monthOf(c.due);
+      if (c.key === OPENING || !idx.has(dm)) continue;
+      const row = rows[idx.get(dm)];
       row.expected += c.expected;
       row.collected += Math.min(c.paid, c.expected);
     }
@@ -476,8 +487,8 @@ function expectedReport(state, settings, f, today) {
     total: { month: 'Total', expected: e, collected: c, variance: c - e, rate: formatRatio(c, e, 1) },
   });
   const byProp = props.map((p) => {
-    const ledger = propertyLedger(p, state.payments, today, { throughMonth: to });
-    const ch = ledger.charges.filter((x) => idx.has(x.key));
+    const ledger = propertyLedger(p, state.payments, today, { dueThrough: to });
+    const ch = ledger.charges.filter((x) => x.key !== OPENING && idx.has(monthOf(x.due)));
     const pe = ch.reduce((a, x) => a + x.expected, 0);
     const pc = ch.reduce((a, x) => a + Math.min(x.paid, x.expected), 0);
     return { property: p.name, expected: pe, collected: pc, variance: pc - pe, rate: pe ? formatRatio(pc, pe, 1) : '—' };

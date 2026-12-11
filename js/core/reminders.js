@@ -1,6 +1,8 @@
 // In-app reminders computed from the data each time the app opens (no fake notifications).
 import { formatMoney } from './money.js';
-import { diffDays, formatDate, formatMonth, relativeDays } from './dates.js';
+import {
+  diffDays, formatDate, formatMonth, formatMonthSpan, relativeDays, addDays, monthOf,
+} from './dates.js';
 import { propertyLedger, OPENING } from './ledger.js';
 import { upcomingIncrease } from './rent.js';
 import { memberBalances, memberLabel } from './shares.js';
@@ -25,7 +27,7 @@ export function computeReminders(state, today, settings) {
   const out = [];
   for (const property of state.properties) {
     if (property.archived) continue;
-    const ledger = propertyLedger(property, state.payments, today, { graceDays: r.graceDays });
+    const ledger = propertyLedger(property, state.payments, today, { graceDays: r.graceDays, dueThrough: monthOf(addDays(today, r.dueSoonDays)) });
     const overdue = ledger.charges.filter((c) => c.overdue);
     if (overdue.length) {
       const total = overdue.reduce((s, c) => s + c.outstanding, 0);
@@ -42,19 +44,29 @@ export function computeReminders(state, today, settings) {
         action: { kind: 'receive', id: property.id },
       });
     }
+    // One reminder per due date (a quarterly payment covers several months).
+    const byDue = new Map();
     for (const c of ledger.charges) {
       if (c.overdue || c.outstanding <= 0) continue;
       const days = diffDays(today, c.due);
       if (days < 0 || days > r.dueSoonDays) continue;
+      if (!byDue.has(c.due)) byDue.set(c.due, []);
+      byDue.get(c.due).push(c);
+    }
+    for (const [due, list] of byDue) {
+      const days = diffDays(today, due);
+      const amount = list.reduce((s, c) => s + c.outstanding, 0);
+      const partly = list.some((c) => c.paid > 0);
+      const label = list.length === 1 ? chargeLabel(list[0]) : formatMonthSpan(list.filter((c) => c.month).map((c) => c.month));
       out.push({
-        id: `due-${property.id}-${c.key}`,
+        id: `due-${property.id}-${list[0].key}`,
         type: 'due',
         severity: days === 0 ? 'warn' : 'info',
-        title: `Rent due ${relativeDays(today, c.due)} · ${property.name}`,
-        detail: `${chargeLabel(c)} · ${formatMoney(c.outstanding)}${c.paid > 0 ? ' remaining' : ''}`,
-        date: c.due,
+        title: `Rent due ${relativeDays(today, due)} · ${property.name}`,
+        detail: `${label} · ${formatMoney(amount)}${partly ? ' remaining' : ''}`,
+        date: due,
         propertyId: property.id,
-        amount: c.outstanding,
+        amount,
         action: { kind: 'receive', id: property.id },
       });
     }

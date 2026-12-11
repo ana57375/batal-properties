@@ -2,7 +2,9 @@
 // which a local-only web app cannot do by itself.
 import { formatMoney } from './money.js';
 import { addMonths, dueDateFor, monthOf, formatDate, addDays } from './dates.js';
-import { currentRent, upcomingIncrease } from './rent.js';
+import {
+  currentRent, upcomingIncrease, frequencyOf, periodStartOf, chargeDueDate, rentLabel,
+} from './rent.js';
 import { memberLabel } from './shares.js';
 
 const PRODID = '-//Batal Properties//Rent Reminders//EN';
@@ -44,8 +46,8 @@ function utcStamp(now) {
   return now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
 }
 
-/** Monthly RRULE that clamps the day to short months (e.g. 31 -> last day of the month). */
-export function monthlyRule(day, untilIso = null) {
+/** Monthly RRULE (optionally every N months) that clamps the day to short months (31 -> last day). */
+export function monthlyRule(day, untilIso = null, interval = 1) {
   let byDay;
   if (day <= 28) byDay = `BYMONTHDAY=${day}`;
   else {
@@ -53,7 +55,7 @@ export function monthlyRule(day, untilIso = null) {
     for (let d = 28; d <= day; d += 1) days.push(d);
     byDay = `BYMONTHDAY=${days.join(',')};BYSETPOS=-1`;
   }
-  return `RRULE:FREQ=MONTHLY;${byDay}${untilIso ? `;UNTIL=${basic(untilIso)}` : ''}`;
+  return `RRULE:FREQ=MONTHLY;${interval > 1 ? `INTERVAL=${interval};` : ''}${byDay}${untilIso ? `;UNTIL=${basic(untilIso)}` : ''}`;
 }
 
 function alarm(trigger, description) {
@@ -97,9 +99,16 @@ export function buildCalendar({ properties, settings, today, include = DEFAULT_I
   for (const p of properties) {
     if (p.archived) continue;
     const thisMonth = monthOf(today);
-    let first = dueDateFor(thisMonth, p.dueDay);
-    if (first < today) first = dueDateFor(addMonths(thisMonth, 1), p.dueDay);
-    if (p.trackingStart && first < dueDateFor(p.trackingStart, p.dueDay)) first = dueDateFor(p.trackingStart, p.dueDay);
+    const f = frequencyOf(p);
+    // Next due date of the payment schedule (monthly, quarterly, …).
+    let start = periodStartOf(p, thisMonth);
+    let first = chargeDueDate(p, start);
+    if (first < today) {
+      start = addMonths(start, f);
+      first = chargeDueDate(p, start);
+    }
+    const trackingDue = p.trackingStart ? chargeDueDate(p, periodStartOf(p, p.trackingStart)) : null;
+    if (trackingDue && first < trackingDue) first = trackingDue;
     const until = p.contractEnd && p.contractEnd >= first ? p.contractEnd : null;
     const contractOver = p.contractEnd && p.contractEnd < first;
     const tenant = p.tenantName ? ` from ${p.tenantName}` : '';
@@ -108,23 +117,29 @@ export function buildCalendar({ properties, settings, today, include = DEFAULT_I
         uid: `rent-${p.id}@batal-properties`,
         date: first,
         summary: `Rent due · ${p.name}`,
-        description: `Monthly rent${tenant}: ${formatMoney(currentRent(p, today))} (current amount). Open Batal Properties to record the payment when it arrives.`,
-        rrule: monthlyRule(p.dueDay, until),
+        description: `${rentLabel(p)}${tenant}: ${formatMoney(currentRent(p, today))} (current amount). Open Batal Properties to record the payment when it arrives.`,
+        rrule: monthlyRule(p.dueDay, until, f),
         alarms: [alarm(AT_9_DAY_BEFORE, `Rent due tomorrow · ${p.name}`), alarm(AT_9_ON_DAY, `Rent due today · ${p.name}`)],
         stamp,
       }));
       count += 1;
     }
     if (include.overdue && !contractOver) {
-      const followDay = Math.min(28, p.dueDay + Math.max(grace, 3));
-      let fu = dueDateFor(thisMonth, followDay);
-      if (fu < today) fu = dueDateFor(addMonths(thisMonth, 1), followDay);
+      const offset = Math.max(grace, 3);
+      let ps = periodStartOf(p, thisMonth);
+      let fu = addDays(chargeDueDate(p, ps), offset);
+      if (fu < today) {
+        ps = addMonths(ps, f);
+        fu = addDays(chargeDueDate(p, ps), offset);
+      }
+      const followDay = Math.min(28, Number(fu.slice(8, 10)));
+      fu = dueDateFor(monthOf(fu), followDay);
       lines.push(...event({
         uid: `overdue-${p.id}@batal-properties`,
         date: fu,
         summary: `Check rent received · ${p.name}`,
-        description: `If this month's rent${tenant} has not arrived, it is overdue. Check Batal Properties and follow up with the tenant.`,
-        rrule: monthlyRule(followDay, until),
+        description: `If the latest rent payment${tenant} has not arrived, it is overdue. Check Batal Properties and follow up with the tenant.`,
+        rrule: monthlyRule(followDay, until, f),
         alarms: [alarm(AT_9_ON_DAY, `Has the rent for ${p.name} arrived?`)],
         stamp,
       }));

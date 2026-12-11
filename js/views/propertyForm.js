@@ -4,11 +4,13 @@ import {
   openSheet, esc, toast, actionSheet,
 } from '../ui/dom.js';
 import {
-  parseMoney, toInputString, parsePercent, parseParts, formatParts, formatMoney,
+  parseMoney, toInputString, parsePercent, parseParts, formatParts, formatMoney, splitByWeights,
 } from '../core/money.js';
-import { todayISO, monthOf } from '../core/dates.js';
 import {
-  PROPERTY_TYPES, defaultNextIncreaseDate, sortedHistory, increasedAmount,
+  todayISO, monthOf, addMonths, formatMonthName,
+} from '../core/dates.js';
+import {
+  PROPERTY_TYPES, FREQUENCIES, defaultNextIncreaseDate, sortedHistory, increasedAmount, frequencyOf, rentLabel, periodDueMonth,
 } from '../core/rent.js';
 import { memberLabel } from '../core/shares.js';
 import { isActivePayment } from '../core/ledger.js';
@@ -32,6 +34,9 @@ export function openPropertyForm(existing = null) {
     tenantName: '',
     tenantPhone: '',
     dueDay: 1,
+    frequency: 1,
+    periodStart: null,
+    dueTiming: 'start',
     trackingStart: monthOf(today),
     openingBalance: 0,
     contractStart: '',
@@ -66,7 +71,11 @@ export function openPropertyForm(existing = null) {
 
     <p class="form-caption">Rent</p>
     <div class="form-group">
-      <div class="field"><label for="pf-rent">Monthly rent</label>
+      <div class="field" style="padding-top:8px;padding-bottom:8px">${rentLocked
+    ? `<span class="f-label">Paid</span><span class="row-value strong" style="max-width:none">${esc(FREQUENCIES.find((x) => x.months === frequencyOf(p)).label)}</span>`
+    : `<div class="seg full lg" data-seg="freq">${FREQUENCIES.map((x) => `<button type="button" class="${frequencyOf(p) === x.months ? 'on' : ''}" data-val="${x.months}">${x.months === 6 ? '6 months' : x.label}</button>`).join('')}</div>`}
+      </div>
+      <div class="field"><label for="pf-rent" data-rent-label>${esc(rentLabel(p))}</label>
         ${rentLocked
     ? `<span class="row-value strong" style="max-width:none">${esc(formatMoney(sortedHistory(p).slice(-1)[0].amount))}</span>`
     : `<input id="pf-rent" name="rent" inputmode="decimal" placeholder="0" value="${esc(toInputString(f.rent))}" /><span class="suffix">EGP</span>`}
@@ -74,10 +83,18 @@ export function openPropertyForm(existing = null) {
       <div class="field"><label for="pf-due">Due day</label>
         <select id="pf-due" name="dueDay">${Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}" ${p.dueDay === i + 1 ? 'selected' : ''}>${i + 1}${i + 1 > 28 ? ' (or last day)' : ''}</option>`).join('')}</select>
       </div>
+      <div data-period-fields class="${frequencyOf(p) === 1 ? 'hidden' : ''}">
+        <div class="field"><label for="pf-ps">First payment month</label><input id="pf-ps" name="periodStart" type="month" value="${esc(p.periodStart || p.trackingStart)}" ${rentLocked ? 'disabled' : ''} /></div>
+        <div class="field" style="padding-top:8px;padding-bottom:8px"><div class="seg full lg" data-seg="timing">
+          <button type="button" class="${p.dueTiming !== 'end' ? 'on' : ''}" data-val="start" ${rentLocked ? 'disabled' : ''}>Paid in advance</button>
+          <button type="button" class="${p.dueTiming === 'end' ? 'on' : ''}" data-val="end" ${rentLocked ? 'disabled' : ''}>Paid at period end</button>
+        </div></div>
+      </div>
       <div class="field"><label for="pf-track">Track from</label><input id="pf-track" name="trackingStart" type="month" value="${esc(p.trackingStart)}" /></div>
       <div class="field"><label for="pf-open">Previous balance</label><input id="pf-open" name="openingBalance" inputmode="decimal" placeholder="0" value="${p.openingBalance ? esc(toInputString(p.openingBalance)) : ''}" /><span class="suffix">EGP</span></div>
     </div>
-    <p class="form-foot">${rentLocked ? 'To change the rent, use “Change rent” on the property page so past months keep their original amount. ' : ''}“Track from” is the first month this app expects rent. Unpaid rent from before that month goes in “Previous balance”.</p>
+    <p class="form-foot" data-freq-preview></p>
+    <p class="form-foot">${rentLocked ? 'To change the rent, use “Change rent” on the property page so past months keep their original amount. The payment frequency can only be changed before any payment is recorded. ' : ''}“Track from” is the first month this app expects rent. Unpaid rent from before that month goes in “Previous balance”.</p>
 
     <p class="form-caption">Contract</p>
     <div class="form-group">
@@ -138,6 +155,13 @@ export function openPropertyForm(existing = null) {
         const v = b.dataset.val;
         const which = seg.dataset.seg;
         if (which === 'type') p.type = v;
+        if (which === 'freq') {
+          p.frequency = Number(v);
+          api.q('[data-period-fields]').classList.toggle('hidden', p.frequency === 1);
+          api.q('[data-rent-label]').textContent = rentLabel(p);
+          if (!api.q('[name="periodStart"]').value) api.q('[name="periodStart"]').value = api.q('[name="trackingStart"]').value;
+        }
+        if (which === 'timing') p.dueTiming = v;
         if (which === 'incType') {
           const prevType = p.increase.type;
           p.increase.type = v;
@@ -175,6 +199,9 @@ export function openPropertyForm(existing = null) {
     out.tenantPhone = q('tenantPhone').value.trim();
     out.dueDay = Number(q('dueDay').value);
     out.trackingStart = q('trackingStart').value;
+    out.frequency = frequencyOf(p);
+    out.periodStart = out.frequency > 1 ? (q('periodStart').value || out.trackingStart) : null;
+    out.dueTiming = out.frequency > 1 && p.dueTiming === 'end' ? 'end' : 'start';
     const ob = q('openingBalance').value.trim();
     out.openingBalance = ob ? parseMoney(ob) : 0;
     out.contractStart = q('contractStart').value;
@@ -210,8 +237,22 @@ export function openPropertyForm(existing = null) {
 
   function preview() {
     const d = read();
+    const fEl = sheet.q('[data-freq-preview]');
+    const amount = rentLocked ? sortedHistory(d).slice(-1)[0].amount : d.rentHistory[0]?.amount;
+    const freq = frequencyOf(d);
+    if (freq === 1) {
+      fEl.textContent = `Rent is due on day ${d.dueDay} of every month.`;
+    } else {
+      const anchor = /^\d{4}-\d{2}$/.test(d.periodStart || '') ? d.periodStart : d.trackingStart;
+      const dueMonths = [];
+      if (/^\d{4}-\d{2}$/.test(anchor || '')) {
+        for (let i = 0; i < 12; i += freq) dueMonths.push(formatMonthName(periodDueMonth(d, addMonths(anchor, i))));
+      }
+      const monthly = Number.isInteger(amount) && amount > 0 ? splitByWeights(amount, Array(freq).fill(1)) : null;
+      fEl.textContent = `One payment every ${freq === 12 ? 'year' : `${freq} months`}${dueMonths.length ? `, due on day ${d.dueDay} of ${dueMonths.join(', ')}` : ''}${d.dueTiming === 'end' ? ' (at the end of each period)' : ' (in advance)'}.${monthly ? ` ${formatMoney(amount)} per payment ≈ ${formatMoney(monthly[0])} a month.` : ''}`;
+    }
     const incEl = sheet.q('[data-inc-preview]');
-    const rent = rentLocked ? sortedHistory(d).slice(-1)[0].amount : d.rentHistory[0]?.amount;
+    const rent = amount;
     if (d.increase.type !== 'none' && Number.isInteger(rent) && rent > 0 && d.increase.value > 0) {
       const next = increasedAmount(rent, d.increase);
       incEl.textContent = `${formatMoney(rent)} → ${formatMoney(next)} (+${formatMoney(next - rent)}) on the next increase date. ${d.increase.mode === 'auto' ? 'Applied automatically on that date — choose this only if the increase is explicitly agreed in the contract.' : 'You will be asked to confirm it.'} Reminders 30 and 7 days before and on the day.`;
@@ -230,7 +271,7 @@ export function openPropertyForm(existing = null) {
 
   async function save() {
     const data = read();
-    const fieldMap = { name: 'name', rent: 'rent', dueDay: 'dueDay', contractStart: 'contractStart', contractEnd: 'contractEnd', trackingStart: 'trackingStart', openingBalance: 'openingBalance', increaseValue: 'incValue', increaseDate: 'incDate', familyBp: 'familyPct' };
+    const fieldMap = { name: 'name', rent: 'rent', dueDay: 'dueDay', contractStart: 'contractStart', contractEnd: 'contractEnd', trackingStart: 'trackingStart', openingBalance: 'openingBalance', increaseValue: 'incValue', increaseDate: 'incDate', familyBp: 'familyPct', periodStart: 'periodStart' };
     sheet.qa('.field.invalid').forEach((x) => x.classList.remove('invalid'));
     if (data.openingBalance === null) {
       toast('Previous balance is not a valid amount.', { type: 'error' });

@@ -74,6 +74,7 @@ async function addProperty(p) {
   const sh = sheet();
   await sh.locator('[name="name"]').fill(p.name);
   if (p.type) await sh.locator(`[data-seg="type"] [data-val="${p.type}"]`).click();
+  if (p.freq) await sh.locator(`[data-seg="freq"] [data-val="${p.freq}"]`).click();
   await sh.locator('[name="tenantName"]').fill(p.tenant || '');
   await sh.locator('[name="tenantPhone"]').fill(p.phone || '');
   await sh.locator('[name="rent"]').fill(p.rent);
@@ -81,6 +82,7 @@ async function addProperty(p) {
   await sh.locator('[name="contractStart"]').fill(p.contractStart);
   await sh.locator('[name="contractStart"]').dispatchEvent('input');
   await sh.locator('[name="trackingStart"]').fill(p.track);
+  if (p.periodStart) await sh.locator('[name="periodStart"]').fill(p.periodStart);
   if (p.opening) await sh.locator('[name="openingBalance"]').fill(p.opening);
   if (p.incType) await sh.locator(`[data-seg="incType"] [data-val="${p.incType}"]`).click();
   if (p.incValue) await sh.locator('[name="incValue"]').fill(p.incValue);
@@ -571,6 +573,41 @@ await sleep(300);
 await shot('32-receive-dark');
 await sheet().locator('[data-sheet-close]').click();
 ok('Dark mode renders');
+
+/* ---------- Quarterly tenant ---------- */
+await page.emulateMedia({ colorScheme: 'light' });
+await page.goto(`${BASE}#properties`);
+await sleep(400);
+await addProperty({ name: 'Zamalek Villa', tenant: 'Quarterly Tenant', rent: '30,000', dueDay: 1, contractStart: '2025-12-01', track: '2026-12', freq: 3, periodStart: '2026-12', shot: '33-quarterly-form' });
+s = await state();
+const villa = s.properties.find((p) => p.name === 'Zamalek Villa');
+assert.equal(villa.frequency, 3);
+assert.equal(villa.periodStart, '2026-12');
+assert.equal(villa.rentHistory[0].amount, 3000000);
+await shot('34-quarterly-detail');
+await page.goto(`${BASE}#home`);
+await sleep(400);
+await page.click('.hero [data-action="open-receive"]');
+await sleep(400);
+await sheet().locator(`[data-pick="${villa.id}"]`).click();
+await sleep(300);
+assert.equal(await sheet().locator('[data-amount]').inputValue(), '30,000', 'quarter amount pre-filled');
+assert.equal(await sheet().locator('.chip.on').count(), 3, 'whole quarter selected');
+await shot('35-quarterly-receive');
+await sheet().locator('[data-confirm]').click();
+await sleep(600);
+await sheet().locator('[data-done]').click();
+await sleep(400);
+s = await state();
+const vPay = s.payments.find((p) => p.propertyId === villa.id);
+assert.deepEqual(vPay.allocations.map((a) => a.key), ['2026-12', '2027-01', '2027-02']);
+await page.goto(`${BASE}#properties`);
+await sleep(400);
+const card = await page.locator('.prop-card', { hasText: 'Zamalek Villa' }).textContent();
+assert.match(card, /Quarterly rent/);
+assert.match(card, /Paid/);
+await shot('36-quarterly-card');
+ok('Quarterly tenant: rent per quarter, whole quarter pre-selected in Receive, card shows Paid');
 
 console.log(errors.length ? `\nERRORS:\n${errors.join('\n')}` : '\nNo console/page errors.');
 await browser.close();

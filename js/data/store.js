@@ -148,6 +148,9 @@ export function validateProperty(p) {
   const rent = sortedHistory(p)[0]?.amount;
   if (!Number.isInteger(rent) || rent <= 0) errors.rent = 'Enter the monthly rent.';
   if (!(Number.isInteger(p.dueDay) && p.dueDay >= 1 && p.dueDay <= 31)) errors.dueDay = 'Due day must be between 1 and 31.';
+  const freq = Number(p.frequency || 1);
+  if (![1, 3, 6, 12].includes(freq)) errors.frequency = 'Choose how often rent is paid.';
+  if (freq > 1 && !isMonthKey(p.periodStart)) errors.periodStart = 'Choose the first payment month.';
   if (!isISODate(p.contractStart)) errors.contractStart = 'Enter the contract start date.';
   if (p.contractEnd && !isISODate(p.contractEnd)) errors.contractEnd = 'Invalid end date.';
   if (p.contractEnd && isISODate(p.contractStart) && p.contractEnd < p.contractStart) errors.contractEnd = 'End date is before the start date.';

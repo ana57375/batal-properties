@@ -11,10 +11,10 @@ import {
   formatDate, formatMonth, monthOf, addMonths, todayISO,
 } from '../core/dates.js';
 import {
-  propertyLedger, OPENING, paymentLateness,
+  propertyLedger, OPENING, paymentLateness, propertySnapshot,
 } from '../core/ledger.js';
 import {
-  currentRent, upcomingIncrease, sortedHistory, typeLabel,
+  currentRent, upcomingIncrease, sortedHistory, typeLabel, frequencyOf, frequencyLabel, shortRentLabel, rentLabel,
 } from '../core/rent.js';
 import { memberLabel } from '../core/shares.js';
 import {
@@ -38,17 +38,20 @@ function render({ id }, { state, settings, today }) {
   const p = state.properties.find((x) => x.id === id);
   if (!p) return page({ title: 'Not found', back: { href: 'properties', label: 'Properties' }, body: '<p class="muted center">This property no longer exists.</p>' });
   const grace = settings.reminders?.graceDays || 0;
-  const ledger = propertyLedger(p, state.payments, today, { throughMonth: addMonths(monthOf(today), 3), graceDays: grace });
-  const upto = ledger.charges.filter((c) => c.key === OPENING || c.key <= monthOf(today));
+  const freq = frequencyOf(p);
+  const ledger = propertyLedger(p, state.payments, today, { throughMonth: addMonths(monthOf(today), Math.max(3, freq + 2)), graceDays: grace });
+  // Everything due up to the end of this month (a quarter paid in advance is due at its start).
+  const upto = ledger.charges.filter((c) => c.key === OPENING || monthOf(c.due) <= monthOf(today));
   const outstanding = upto.reduce((s, c) => s + c.outstanding, 0);
   const overdue = upto.filter((c) => c.overdue).reduce((s, c) => s + c.outstanding, 0);
   const advance = ledger.charges.filter((c) => c.key !== OPENING && c.key > monthOf(today)).reduce((s, c) => s + c.paid, 0) + ledger.totals.advance;
-  const thisMonth = ledger.charges.find((c) => c.key === monthOf(today));
+  const thisMonth = propertySnapshot(p, state.payments, today, { graceDays: grace }).currentCharge;
+  const periodName = { 1: formatMonth(monthOf(today)), 3: 'This quarter', 6: 'This 6-month period', 12: 'This year’s rent' }[freq];
   const inc = upcomingIncrease(p, today);
   const allPayments = state.payments.filter((x) => x.propertyId === p.id);
   // Current and past months (newest first); months paid ahead are summarised below the list.
   const months = [...upto].reverse();
-  const paidAhead = ledger.charges.filter((c) => c.key !== OPENING && c.key > monthOf(today) && c.paid > 0);
+  const paidAhead = ledger.charges.filter((c) => c.key !== OPENING && monthOf(c.due) > monthOf(today) && c.paid > 0);
   const shownMonths = ui.showAllMonths ? months : months.slice(0, 8);
   const shownPays = ui.showAllPayments ? allPayments : allPayments.slice(0, 6);
   const members = settings.members;
@@ -62,8 +65,8 @@ function render({ id }, { state, settings, today }) {
       ${p.address ? `<p class="small">${esc(p.address)}</p>` : ''}
     </div>
     <div class="kv-grid">
-      <div class="kv"><div class="k">Monthly rent</div><div class="v">${esc(formatMoney(currentRent(p, today)))}</div></div>
-      <div class="kv"><div class="k">${esc(formatMonth(monthOf(today)))}</div><div class="v" style="font-size:16px;padding-top:3px">${thisMonth ? statusPill(thisMonth.status, thisMonth.overdue) : '<span class="pill neutral">Not charged</span>'}</div></div>
+      <div class="kv"><div class="k">${esc(shortRentLabel(p))}</div><div class="v">${esc(formatMoney(currentRent(p, today)))}</div></div>
+      <div class="kv"><div class="k">${esc(periodName)}</div><div class="v" style="font-size:16px;padding-top:3px">${thisMonth ? statusPill(thisMonth.status, thisMonth.overdue) : '<span class="pill neutral">Not charged</span>'}</div></div>
       <div class="kv"><div class="k">Outstanding</div><div class="v ${overdue ? 'red' : outstanding ? '' : 'green'}">${esc(formatMoney(outstanding))}</div></div>
       <div class="kv"><div class="k">Paid in advance</div><div class="v ${advance ? 'accent' : ''}">${esc(formatMoney(advance))}</div></div>
     </div>
@@ -131,7 +134,8 @@ function render({ id }, { state, settings, today }) {
     <div class="section">
       <p class="section-caption">Details</p>
       <div class="list">
-        ${detailRow('Due day', `Day ${p.dueDay} of each month`)}
+        ${detailRow('Payment schedule', freq === 1 ? `Monthly · day ${p.dueDay}` : `${frequencyLabel(p)} · day ${p.dueDay} · ${p.dueTiming === 'end' ? 'at period end' : 'in advance'}`)}
+        ${freq > 1 ? detailRow('Payment cycle starts', formatMonth(p.periodStart || p.trackingStart)) : ''}
         ${detailRow('Contract', `${formatDate(p.contractStart)} – ${p.contractEnd ? formatDate(p.contractEnd) : 'open-ended'}`)}
         ${detailRow('Tracking since', formatMonth(p.trackingStart))}
         ${p.openingBalance ? detailRow('Previous balance', formatMoney(p.openingBalance)) : ''}
@@ -169,7 +173,7 @@ function openIncreaseSheet(p) {
         <div class="inc-flow"><span>${esc(formatMoney(inc.fromAmount))}</span>${icon('arrowRight')}<span class="to">${esc(formatMoney(inc.toAmount))}</span></div>
         <div class="muted small">Effective ${esc(formatDate(inc.date, 'long'))} · applies to ${esc(formatMonth(inc.effectiveMonth))} rent onward</div>
       </div>
-      <p class="form-caption">New monthly rent</p>
+      <p class="form-caption">New ${esc(rentLabel(p).toLowerCase())}</p>
       <div class="form-group"><div class="field"><label for="inc-amt">Amount</label><input id="inc-amt" inputmode="decimal" value="${esc(toInputString(inc.toAmount))}" /><span class="suffix">EGP</span></div></div>
       <p class="form-foot">Adjust only if the agreed amount differs (for example, rounded). Previous months and payments are not changed.</p>`,
     foot: '<button class="btn" data-ok>Apply increase</button>',
@@ -195,11 +199,11 @@ function openRentChangeSheet(p) {
     body: `
       <p class="form-caption">New rent</p>
       <div class="form-group">
-        <div class="field"><label for="rc-amt">Monthly rent</label><input id="rc-amt" inputmode="decimal" value="${esc(toInputString(currentRent(p, today)))}" /><span class="suffix">EGP</span></div>
+        <div class="field"><label for="rc-amt">${esc(rentLabel(p))}</label><input id="rc-amt" inputmode="decimal" value="${esc(toInputString(currentRent(p, today)))}" /><span class="suffix">EGP</span></div>
         <div class="field"><label for="rc-from">Effective from</label><input id="rc-from" type="month" value="${esc(monthOf(today))}" /></div>
         <div class="field"><label for="rc-note">Note</label><input id="rc-note" placeholder="Optional" /></div>
       </div>
-      <p class="form-foot">Use this for renegotiated rent. Scheduled annual increases are applied from the increase card instead.</p>`,
+      <p class="form-foot">Use this for renegotiated rent. Scheduled annual increases are applied from the increase card instead.${frequencyOf(p) > 1 ? ' For rent paid every few months, a change takes effect from the payment period that starts on or after the chosen month.' : ''}</p>`,
     foot: '<button class="btn" data-ok>Save new rent</button>',
     onMount(api) {
       api.q('[data-ok]').addEventListener('click', async () => {
