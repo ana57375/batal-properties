@@ -15,6 +15,7 @@ import propertyDetail from './views/propertyDetail.js';
 import payments from './views/payments.js';
 import shares from './views/shares.js';
 import member from './views/member.js';
+import settlement from './views/settlement.js';
 import more from './views/more.js';
 import reports from './views/reports.js';
 import reportView from './views/reportView.js';
@@ -38,6 +39,7 @@ const ROUTES = [
   { pattern: /^payments$/, view: payments, tab: 'payments' },
   { pattern: /^shares$/, view: shares, tab: 'shares' },
   { pattern: /^member\/([\w-]+)$/, view: member, tab: 'shares', params: ['id'] },
+  { pattern: /^settlement(?:\/(\d{4}-\d{2}))?$/, view: settlement, tab: 'shares', params: ['id'] },
   { pattern: /^more$/, view: more, tab: 'more' },
   { pattern: /^reports$/, view: reports, tab: 'more' },
   { pattern: /^report\/([\w-]+)$/, view: reportView, tab: 'more', params: ['id'] },
@@ -73,7 +75,7 @@ function matchRoute(fullPath) {
     const m = path.match(r.pattern);
     if (m) {
       const params = { query };
-      (r.params || []).forEach((name, i) => { params[name] = decodeURIComponent(m[i + 1]); });
+      (r.params || []).forEach((name, i) => { params[name] = m[i + 1] ? decodeURIComponent(m[i + 1]) : undefined; });
       return { route: r, params };
     }
   }

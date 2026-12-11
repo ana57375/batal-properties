@@ -15,6 +15,7 @@ import {
 import { memberLabel } from '../core/shares.js';
 import { propAvatar, statusPill, memberAvatar } from './components.js';
 import { openShareDistribution } from './shareDistribution.js';
+import { isMonthClosed, rentalMonthOf } from '../core/settlement.js';
 
 function keyLabel(key) {
   return key === OPENING ? 'Prev. balance' : formatMonth(key);
@@ -93,7 +94,8 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
     s.options = monthOptions(p, store.getState().payments, today, { excludePaymentId: editing?.id || null, futureMonths: Math.max(6, frequencyOf(p) * 2), graceDays: grace });
     const valid = new Set(s.options.map((o) => o.key));
     const preset = (presetKeys || []).filter((k) => valid.has(k));
-    s.selected = new Set(preset.length ? preset : defaultSelection(s.options));
+    const open = s.options.filter((o) => !isMonthClosed(store.getState(), rentalMonthOf(o.key, p)));
+    s.selected = new Set(preset.length ? preset : defaultSelection(open));
     if (editing) {
       s.amount = editing.amount;
       s.touched = true;
@@ -118,6 +120,8 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
       const state = o.outstanding === 0 ? 'paid' : o.overdue ? 'overdue' : '';
       const sub = o.outstanding === 0 ? 'Paid' : o.paid > 0 ? `${formatMoney(o.outstanding, { currency: false })} left` : formatMoney(o.outstanding, { currency: false });
       const isFuture = o.month && monthOf(o.due) > monthOf(today);
+      const locked = isMonthClosed(store.getState(), rentalMonthOf(o.key, property()));
+      if (locked) return `<button class="chip" data-locked="${esc(o.key)}" style="opacity:.5"><div class="c-top">${icon('lock')}${esc(keyLabel(o.key))}</div><div class="c-sub">Month closed</div></button>`;
       return `<button class="chip ${on ? 'on' : ''} ${state}" data-key="${esc(o.key)}">
         <div class="c-top">${on ? icon('checkCircle') : ''}${esc(keyLabel(o.key))}</div>
         <div class="c-sub">${esc(sub)}${o.overdue ? ' · late' : isFuture && o.outstanding ? ' · advance' : ''}</div>
@@ -212,6 +216,10 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
       renderPick();
       return;
     }
+    if (e.target.closest('[data-locked]')) {
+      toast('This rental month is closed. Reopen it in Monthly Settlement to record rent for it.', { type: 'error' });
+      return;
+    }
     const chip = e.target.closest('[data-key]');
     if (chip) {
       const k = chip.dataset.key;
@@ -302,9 +310,9 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
         <div class="s-icon">${icon('check')}</div>
         <h2>${esc(formatMoney(pay.amount))}</h2>
         <p>received · ${esc(p.name)}</p>
-        <p>${esc(pay.allocations.map((a) => keyLabel(a.key)).join(', '))} · ${esc(formatDate(pay.receivedDate))}</p>
+        <p>Rent for ${esc(pay.allocations.map((a) => keyLabel(a.key)).join(', '))} · received ${esc(formatDate(pay.receivedDate))}</p>
       </div>
-      <p class="section-caption mt16">Family shares</p>
+      <p class="section-caption mt16">Original family shares</p>
       <div class="list">
         ${members.map((m) => `<div class="row with-icon">${memberAvatar(m, members, 30)}<div class="row-main"><div class="row-title">${esc(memberLabel(m))}</div></div><div class="row-value strong">${esc(formatMoney(pay.shares.members[m.id]))}</div></div>`).join('')}
         ${pay.shares.others ? `<div class="row"><div class="row-main"><div class="row-title">Co-owners outside the family</div></div><div class="row-value strong">${esc(formatMoney(pay.shares.others))}</div></div>` : ''}
@@ -315,7 +323,10 @@ export function openReceive({ propertyId = null, keys = null, editId = null } = 
       <div class="btn-row mt8"><button class="btn gray sm" data-undo>${icon('undo')} Undo</button><button class="btn secondary sm" data-done>Done</button></div>`);
     sheet.q('[data-share-wa]').addEventListener('click', () => {
       sheet.close();
-      setTimeout(() => openShareDistribution({ scope: { type: 'payment', paymentId: pay.id } }), 200);
+      const months = [...new Set(pay.allocations.map((a) => rentalMonthOf(a.key, p)))];
+      // One rental month → share that month's distribution; several months → share this payment.
+      const scope = months.length === 1 ? { type: 'month', month: months[0] } : { type: 'payment', paymentId: pay.id };
+      setTimeout(() => openShareDistribution({ scope }), 200);
     });
     sheet.q('[data-done]').addEventListener('click', () => sheet.close());
     sheet.q('[data-backup]')?.addEventListener('click', () => {

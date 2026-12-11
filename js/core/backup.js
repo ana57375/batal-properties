@@ -4,7 +4,7 @@ import { isISODate, isMonthKey, timestampForFilename } from './dates.js';
 import { OPENING } from './ledger.js';
 
 export const BACKUP_FORMAT = 'batal-properties-backup';
-export const BACKUP_VERSION = 1;
+export const BACKUP_VERSION = 2;
 
 /** Settings keys that are device-specific and never leave the device. */
 const DEVICE_ONLY_SETTINGS = ['security'];
@@ -15,11 +15,13 @@ export function stripDeviceSettings(settings) {
   return copy;
 }
 
-export async function buildBackup({ properties, payments, transfers, log, settings }, { appVersion = '1.0.0', now = new Date() } = {}) {
+export async function buildBackup({ properties, payments, transfers, adjustments = [], months = [], log, settings }, { appVersion = '1.1.0', now = new Date() } = {}) {
   const data = {
     properties,
     payments,
     transfers,
+    adjustments,
+    months,
     log,
     settings: stripDeviceSettings(settings),
   };
@@ -34,6 +36,8 @@ export async function buildBackup({ properties, payments, transfers, log, settin
       properties: properties.length,
       payments: payments.length,
       transfers: transfers.length,
+      adjustments: adjustments.length,
+      closedMonths: months.filter((m) => m.status === 'closed').length,
       log: log.length,
     },
     checksum: { algorithm: 'SHA-256', value: checksum },
@@ -79,6 +83,11 @@ export async function verifyBackup(obj) {
     errors.push('The backup is missing required sections.');
     return { ok: false, errors, warnings, counts: null };
   }
+  if (obj.version >= 2 && (!Array.isArray(d.adjustments) || !Array.isArray(d.months))) {
+    errors.push('The backup is missing the monthly settlement sections.');
+    return { ok: false, errors, warnings, counts: null };
+  }
+  if (obj.version < 2) warnings.push('Older backup format: transfers will be assigned to the month of their date; there are no adjustments.');
   if (!obj.checksum?.value) {
     errors.push('The backup has no integrity checksum.');
   } else {
@@ -115,6 +124,12 @@ export async function verifyBackup(obj) {
     const allocSum = (pay.allocations || []).reduce((s, a) => s + a.amount, 0);
     if (allocSum !== pay.amount) errors.push(`Payment of ${pay.amount / 100} EGP on ${pay.receivedDate} does not reconcile with its months.`);
     if ((pay.allocations || []).some((a) => a.key !== OPENING && !isMonthKey(a.key))) errors.push('A payment has an invalid month.');
+    for (const a of pay.allocations || []) {
+      if (a.shares) {
+        const t = Object.values(a.shares.members || {}).reduce((x, y) => x + y, 0) + (a.shares.others || 0);
+        if (t !== a.amount) errors.push(`Shares of the payment on ${pay.receivedDate} do not add up for ${a.key}.`);
+      }
+    }
     if (pay.shares) {
       const s = Object.values(pay.shares.members || {}).reduce((a, b) => a + b, 0) + (pay.shares.others || 0);
       if (s !== pay.amount) errors.push(`Shares of the payment on ${pay.receivedDate} do not add up to the amount received.`);
@@ -127,6 +142,16 @@ export async function verifyBackup(obj) {
     if (!memberIds.has(t.memberId)) errors.push('A transfer refers to an unknown family member.');
     if (!Number.isInteger(t.amount) || t.amount <= 0) errors.push('A transfer has an invalid amount.');
     if (!isISODate(t.date)) errors.push('A transfer has an invalid date.');
+    if (t.month !== undefined && !isMonthKey(t.month)) errors.push('A transfer has an invalid rental month.');
+  }
+  for (const a of d.adjustments || []) {
+    dup(a.id, 'adjustment');
+    if (!isMonthKey(a.month)) errors.push('An adjustment has an invalid rental month.');
+    if (!Number.isInteger(a.amount) || a.amount <= 0) errors.push('An adjustment has an invalid amount.');
+    if ((a.fromMemberId && !memberIds.has(a.fromMemberId)) || (a.toMemberId && !memberIds.has(a.toMemberId))) errors.push('An adjustment refers to an unknown family member.');
+  }
+  for (const m of d.months || []) {
+    if (!isMonthKey(m.month)) errors.push('A month record is invalid.');
   }
   if (members.length !== 4) warnings.push('Family members are not fully configured in this backup.');
   const counts = {
@@ -134,6 +159,8 @@ export async function verifyBackup(obj) {
     archived: d.properties.filter((p) => p.archived).length,
     payments: d.payments.length,
     transfers: d.transfers.length,
+    adjustments: (d.adjustments || []).filter((a) => a.status !== 'deleted').length,
+    closedMonths: (d.months || []).filter((m) => m.status === 'closed').length,
     log: d.log.length,
     members: members.map((m) => m.name).filter(Boolean),
     exportedAt: obj.exportedAt,

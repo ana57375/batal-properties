@@ -288,8 +288,8 @@ export function inPeriod(iso, period) {
 
 /**
  * Dashboard metrics for a period.
- * expected/collected are accrual based (rent of the period's months and what was paid toward them);
- * received is cash based (payments whose received date falls in the period).
+ * expected/collected belong to RENTAL months (rent for the period's months and what was paid
+ * toward them, whenever it was received); `received` is cash by receipt date, shown separately.
  */
 export function computePeriodMetrics(state, period, today, { graceDays = 0, meId = null } = {}) {
   const { properties, payments } = state;
@@ -301,9 +301,9 @@ export function computePeriodMetrics(state, period, today, { graceDays = 0, meId
   let expected = 0;
   let collected = 0;
   for (const property of properties) {
-    const ledger = propertyLedger(property, payments, today, { dueThrough: maxMonth, graceDays });
-    // Charges count in the month they are due (a quarterly payment counts in its due month).
-    const charges = ledger.charges.filter((c) => (c.key === OPENING ? includeOpening : monthSet.has(monthOf(c.due))));
+    const ledger = propertyLedger(property, payments, today, { throughMonth: maxMonth, graceDays });
+    // Charges count in their own rental month (never by receipt or due date).
+    const charges = ledger.charges.filter((c) => (c.key === OPENING ? includeOpening : monthSet.has(c.key)));
     if (charges.length === 0) continue;
     if (property.archived && !charges.some((c) => c.expected > 0)) continue;
     const pe = charges.reduce((s, c) => s + c.expected, 0);
@@ -361,17 +361,16 @@ export function outstandingSummary(state, today, { graceDays = 0 } = {}) {
   return { outstanding, overdue, rows };
 }
 
-/** Monthly series for one year: expected, collected toward the month, and cash received in the month. */
+/** Monthly series for one year by rental month: expected and collected; plus cash received by receipt month. */
 export function monthlySeries(state, year, today, { graceDays = 0 } = {}) {
   const months = monthsOfYear(year);
   const rows = months.map((m) => ({ month: m, expected: 0, collected: 0, received: 0 }));
   const idx = new Map(months.map((m, i) => [m, i]));
   for (const property of state.properties) {
-    const ledger = propertyLedger(property, state.payments, today, { dueThrough: `${year}-12`, graceDays });
+    const ledger = propertyLedger(property, state.payments, today, { throughMonth: `${year}-12`, graceDays });
     for (const c of ledger.charges) {
-      const dm = monthOf(c.due);
-      if (c.key === OPENING || !idx.has(dm)) continue;
-      const r = rows[idx.get(dm)];
+      if (c.key === OPENING || !idx.has(c.key)) continue;
+      const r = rows[idx.get(c.key)];
       r.expected += c.expected;
       r.collected += Math.min(c.paid, c.expected);
     }
@@ -384,14 +383,19 @@ export function monthlySeries(state, year, today, { graceDays = 0 } = {}) {
   return rows;
 }
 
-/** Cash received per year (all years with payments, plus the current year). */
+/** Rent collected per RENTAL year (all years with collections, plus the current year). */
 export function yearlySeries(state, today) {
   const map = new Map();
   map.set(yearOf(today), 0);
+  const props = new Map(state.properties.map((p) => [p.id, p]));
   for (const p of state.payments) {
     if (!isActivePayment(p)) continue;
-    const y = yearOf(p.receivedDate);
-    map.set(y, (map.get(y) || 0) + p.amount);
+    const prop = props.get(p.propertyId);
+    for (const a of p.allocations || []) {
+      const month = a.key === OPENING ? (prop ? addMonths(prop.trackingStart, -1) : monthOf(p.receivedDate)) : a.key;
+      const y = yearOf(month);
+      map.set(y, (map.get(y) || 0) + a.amount);
+    }
   }
   return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([year, received]) => ({ year, received }));
 }

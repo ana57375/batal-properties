@@ -5,7 +5,8 @@ import {
 } from './dates.js';
 import { propertyLedger, OPENING } from './ledger.js';
 import { upcomingIncrease } from './rent.js';
-import { memberBalances, memberLabel } from './shares.js';
+import { memberLabel } from './shares.js';
+import { familyBalances } from './settlement.js';
 
 const SEVERITY_ORDER = { danger: 0, warn: 1, info: 2 };
 
@@ -122,36 +123,24 @@ export function computeReminders(state, today, settings) {
     }
   }
   if (members.length) {
-    const bal = memberBalances(state.payments, state.transfers, members);
-    for (const m of members) {
-      if (m.isMe) continue;
+    const bal = familyBalances(state, settings, today);
+    const describe = (b) => {
+      const months = b.monthsDue.map((x) => x.month);
+      return months.length === 1 ? formatMonth(months[0]) : `${months.length} months since ${formatMonth(months[0])}`;
+    };
+    for (const m of [...members.filter((x) => !x.isMe), { id: 'others' }]) {
       const b = bal.byMember[m.id];
-      if (b && b.remaining > 0) {
-        out.push({
-          id: `payable-${m.id}`,
-          type: 'payable',
-          severity: 'info',
-          title: `Transfer pending · ${memberLabel(m)}`,
-          detail: `${formatMoney(b.remaining)} of collected rent is still payable`,
-          date: today,
-          memberId: m.id,
-          amount: b.remaining,
-          action: { kind: 'member', id: m.id },
-        });
-      }
-    }
-    const others = bal.byMember.others;
-    if (others && others.remaining > 0) {
+      if (!b || b.remaining <= 0) continue;
       out.push({
-        id: 'payable-others',
+        id: `payable-${m.id}`,
         type: 'payable',
         severity: 'info',
-        title: 'Transfer pending · Other co-owners',
-        detail: `${formatMoney(others.remaining)} belongs to co-owners outside the family`,
+        title: `Transfer pending · ${memberLabel(m)}`,
+        detail: `${formatMoney(b.remaining)} still payable · ${describe(b)}`,
         date: today,
-        memberId: 'others',
-        amount: others.remaining,
-        action: { kind: 'member', id: 'others' },
+        memberId: m.id,
+        amount: b.remaining,
+        action: { kind: 'settlement', id: b.monthsDue[0].month },
       });
     }
   }

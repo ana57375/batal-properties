@@ -1,7 +1,7 @@
 // Minimal promise wrapper around IndexedDB.
 const DB_NAME = 'batal-properties';
-const DB_VERSION = 1;
-export const STORES = ['properties', 'payments', 'transfers', 'log', 'settings', 'snapshots'];
+const DB_VERSION = 2;
+export const STORES = ['properties', 'payments', 'transfers', 'adjustments', 'months', 'log', 'settings', 'snapshots'];
 
 let dbPromise = null;
 
@@ -31,6 +31,9 @@ export function openDB() {
       if (!db.objectStoreNames.contains('log')) db.createObjectStore('log', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings', { keyPath: 'key' });
       if (!db.objectStoreNames.contains('snapshots')) db.createObjectStore('snapshots', { keyPath: 'id' });
+      // v2: month-by-month settlement
+      if (!db.objectStoreNames.contains('adjustments')) db.createObjectStore('adjustments', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('months')) db.createObjectStore('months', { keyPath: 'month' });
     };
     req.onsuccess = () => {
       const db = req.result;

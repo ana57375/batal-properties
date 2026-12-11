@@ -2,16 +2,23 @@
 // mutations atomically (data + activity log in one transaction) and notifies the UI.
 import * as db from './db.js';
 import { formatMoney, formatPercentBp } from '../core/money.js';
-import { formatMonth, formatMonthSpan, formatDate, todayISO, isISODate, isMonthKey } from '../core/dates.js';
+import {
+  formatMonth, formatMonthSpan, formatDate, todayISO, isISODate, isMonthKey, monthOf,
+} from '../core/dates.js';
 import {
   applyIncrease, skipIncrease, autoApplyIncreases, addRentChange, upcomingIncrease, sortedHistory,
 } from '../core/rent.js';
 import { allocatePayment, OPENING, isActivePayment } from '../core/ledger.js';
-import { computeShares, DEFAULT_MEMBERS, memberLabel, OTHERS_ID } from '../core/shares.js';
+import {
+  DEFAULT_MEMBERS, memberLabel, OTHERS_ID, allocationsWithShares, sumShares,
+} from '../core/shares.js';
+import {
+  rentalMonthOf, validateAdjustment, adjustmentTypeLabel, monthSettlement, isMonthClosed,
+} from '../core/settlement.js';
 import { DEFAULT_REMINDER_SETTINGS } from '../core/reminders.js';
 import { stripDeviceSettings } from '../core/backup.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const DEFAULT_SETTINGS = {
   setupComplete: false,
@@ -29,6 +36,8 @@ const state = {
   properties: [],
   payments: [],
   transfers: [],
+  adjustments: [],
+  months: [],
   log: [],
   settings: structuredClone(DEFAULT_SETTINGS),
   ready: false,
@@ -80,9 +89,11 @@ function mergeSettings(saved) {
 
 export async function init() {
   await db.openDB();
-  const [properties, payments, transfers, log, settingsRows] = await Promise.all([
-    db.getAll('properties'), db.getAll('payments'), db.getAll('transfers'), db.getAll('log'), db.getAll('settings'),
+  const [properties, payments, transfers, adjustments, months, log, settingsRows] = await Promise.all([
+    db.getAll('properties'), db.getAll('payments'), db.getAll('transfers'), db.getAll('adjustments'), db.getAll('months'), db.getAll('log'), db.getAll('settings'),
   ]);
+  state.adjustments = adjustments.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  state.months = months;
   state.properties = properties.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   state.payments = payments.sort(paymentSort);
   state.transfers = transfers.sort((a, b) => (b.date === a.date ? String(b.createdAt).localeCompare(String(a.createdAt)) : b.date.localeCompare(a.date)));
@@ -92,8 +103,56 @@ export async function init() {
     state.settings.meta.createdAt = nowIso();
     await db.write([{ store: 'settings', type: 'put', value: { key: 'meta', value: state.settings.meta } }]);
   }
+  await migrateToMonthlySettlement();
   state.ready = true;
   return state;
+}
+
+/**
+ * One-time upgrade for data saved before month-by-month settlement:
+ * - each payment's allocations get their own exact shares (so every rental month has its own entitlement)
+ * - transfers without a rental month are assigned to the month of their transfer date (editable later)
+ */
+async function migrateToMonthlySettlement() {
+  const members = state.settings.members;
+  const ops = [];
+  let paymentsFixed = 0;
+  state.payments = state.payments.map((p) => {
+    if ((p.allocations || []).every((a) => a.shares)) return p;
+    const property = state.properties.find((x) => x.id === p.propertyId);
+    if (!property) return p;
+    const allocations = allocationsWithShares(p.allocations || [], property, members);
+    const next = { ...p, allocations, shares: sumShares(allocations.map((a) => a.shares), members) };
+    ops.push({ store: 'payments', type: 'put', value: next });
+    paymentsFixed += 1;
+    return next;
+  });
+  let transfersFixed = 0;
+  state.transfers = state.transfers.map((t) => {
+    if (t.month) return t;
+    const next = { ...t, month: monthOf(t.date) };
+    ops.push({ store: 'transfers', type: 'put', value: next });
+    transfersFixed += 1;
+    return next;
+  });
+  if (!ops.length) return;
+  const log = logEntry('migration.monthly', 'data', 'all', `Upgraded data for monthly settlement (${paymentsFixed} payment${paymentsFixed === 1 ? '' : 's'}, ${transfersFixed} transfer${transfersFixed === 1 ? '' : 's'} assigned to the month of their date)`);
+  await db.write([...ops, { store: 'log', type: 'put', value: log }]);
+  state.log = [log, ...state.log];
+}
+
+/* ---------------- Closed-month protection ---------------- */
+function paymentMonths(payment) {
+  const property = state.properties.find((x) => x.id === payment.propertyId);
+  if (!property) return [];
+  return [...new Set((payment.allocations || []).map((a) => rentalMonthOf(a.key, property)))];
+}
+
+function assertMonthsOpen(months, action = 'change this') {
+  const closed = [...new Set(months)].filter((m) => isMonthClosed(state, m)).sort();
+  if (closed.length) {
+    throw new Error(`${closed.map((m) => formatMonth(m)).join(', ')} ${closed.length === 1 ? 'is' : 'are'} closed. Reopen ${closed.length === 1 ? 'it' : 'them'} in Monthly Settlement to ${action}.`);
+  }
 }
 
 function paymentSort(a, b) {
@@ -298,7 +357,8 @@ function buildPayment(input, existing = null) {
   if (!Number.isInteger(input.amount) || input.amount <= 0) throw new Error('Enter the amount received.');
   if (!isISODate(input.receivedDate)) throw new Error('Enter the date received.');
   if (input.receivedDate > todayISO()) throw new Error('The received date cannot be in the future.');
-  const { allocations } = allocatePayment(property, state.payments, input.amount, input.keys || [], todayISO(), { excludePaymentId: existing?.id || null });
+  const res = allocatePayment(property, state.payments, input.amount, input.keys || [], todayISO(), { excludePaymentId: existing?.id || null });
+  const allocations = allocationsWithShares(res.allocations, property, state.settings.members);
   const total = allocations.reduce((s, a) => s + a.amount, 0);
   if (total !== input.amount) throw new Error('Allocation error: amounts do not reconcile.');
   const ts = nowIso();
@@ -311,7 +371,7 @@ function buildPayment(input, existing = null) {
     reference: (input.reference || '').trim(),
     note: (input.note || '').trim(),
     allocations,
-    shares: computeShares(input.amount, property, state.settings.members),
+    shares: sumShares(allocations.map((a) => a.shares), state.settings.members),
     status: existing?.status || 'active',
     createdAt: existing?.createdAt || ts,
     updatedAt: ts,
@@ -323,11 +383,13 @@ export function previewPayment(input, excludePaymentId = null) {
   const property = state.properties.find((p) => p.id === input.propertyId);
   if (!property || !Number.isInteger(input.amount) || input.amount <= 0) return null;
   const res = allocatePayment(property, state.payments, input.amount, input.keys || [], todayISO(), { excludePaymentId });
-  return { ...res, shares: computeShares(input.amount, property, state.settings.members) };
+  const allocations = allocationsWithShares(res.allocations, property, state.settings.members);
+  return { ...res, allocations, shares: sumShares(allocations.map((a) => a.shares), state.settings.members) };
 }
 
 export async function recordPayment(input) {
   const payment = buildPayment(input);
+  assertMonthsOpen(paymentMonths(payment), 'record rent for it');
   const summary = `Received ${formatMoney(payment.amount)} · ${propName(payment.propertyId)} · ${monthsText(payment.allocations)}`;
   const prefs = { ...state.settings.preferences, lastMethod: payment.method };
   await commit(
@@ -345,6 +407,7 @@ export async function updatePayment(id, input) {
   const existing = state.payments.find((p) => p.id === id);
   if (!existing) throw new Error('Payment not found');
   const payment = buildPayment({ ...input, propertyId: input.propertyId || existing.propertyId }, existing);
+  assertMonthsOpen([...paymentMonths(existing), ...paymentMonths(payment)], 'edit this payment');
   await commit(
     [{ store: 'payments', type: 'put', value: payment }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
     [logEntry('payment.update', 'payment', id, `Edited payment · ${propName(payment.propertyId)}: ${formatMoney(existing.amount)} → ${formatMoney(payment.amount)}`, {
@@ -362,6 +425,7 @@ export async function updatePayment(id, input) {
 export async function reversePayment(id, reason) {
   const existing = state.payments.find((p) => p.id === id);
   if (!existing || existing.status === 'reversed') return existing;
+  assertMonthsOpen(paymentMonths(existing), 'reverse this payment');
   const next = { ...existing, status: 'reversed', reversedAt: nowIso(), reversalReason: (reason || '').trim(), updatedAt: nowIso() };
   await commit(
     [{ store: 'payments', type: 'put', value: next }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
@@ -387,6 +451,7 @@ export async function restorePayment(id) {
     note: existing.note,
     keys: existing.allocations.map((a) => a.key),
   }, { ...existing, status: 'active' });
+  assertMonthsOpen(paymentMonths(rebuilt), 'restore this payment');
   const next = { ...rebuilt, status: 'active', reversedAt: null, reversalReason: '' };
   await commit(
     [{ store: 'payments', type: 'put', value: next }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
@@ -405,6 +470,7 @@ export async function undoPayment(id) {
   if (!existing) return;
   const ageMs = Date.now() - new Date(existing.createdAt).getTime();
   if (ageMs > 5 * 60 * 1000) throw new Error('Too late to undo. Reverse the payment instead.');
+  assertMonthsOpen(paymentMonths(existing), 'undo this payment');
   const b = { ...state.settings.backup, paymentsSinceBackup: Math.max(0, (state.settings.backup.paymentsSinceBackup || 0) - 1) };
   await commit(
     [{ store: 'payments', type: 'delete', key: id }, ...settingsOpsFor({ backup: b })],
@@ -420,48 +486,199 @@ export async function undoPayment(id) {
 /* Transfers to family members                                         */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Record a transfer to a family member for one or more RENTAL months.
+ * input.allocations: [{ month, amount }] — one transfer record is stored per month (same batch).
+ */
 export async function recordTransfer(input) {
   const valid = [...state.settings.members.filter((m) => !m.isMe).map((m) => m.id), OTHERS_ID];
   if (!valid.includes(input.memberId)) throw new Error('Choose who received the transfer.');
-  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new Error('Enter the amount transferred.');
   if (!isISODate(input.date)) throw new Error('Enter the transfer date.');
+  const parts = input.allocations || (input.month ? [{ month: input.month, amount: input.amount }] : []);
+  if (!parts.length || parts.some((x) => !isMonthKey(x.month) || !Number.isInteger(x.amount) || x.amount <= 0)) throw new Error('Choose the rental month and amount.');
+  assertMonthsOpen(parts.map((x) => x.month), 'record a transfer for it');
   const ts = nowIso();
-  const t = {
+  const batchId = parts.length > 1 ? uid() : null;
+  const records = parts.map((x) => ({
     id: uid(),
     memberId: input.memberId,
-    amount: input.amount,
+    month: x.month,
+    amount: x.amount,
     date: input.date,
     method: input.method === 'cash' ? 'cash' : 'bank',
     reference: (input.reference || '').trim(),
     note: (input.note || '').trim(),
+    batchId,
     status: 'active',
     createdAt: ts,
     updatedAt: ts,
-  };
+  }));
+  const member = state.settings.members.find((m) => m.id === input.memberId) || { id: OTHERS_ID };
+  const total = records.reduce((s, t) => s + t.amount, 0);
+  await commit(
+    [...records.map((t) => ({ store: 'transfers', type: 'put', value: t })), ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('transfer.create', 'transfer', records[0].id, `Transferred ${formatMoney(total)} to ${memberLabel(member)} for ${records.map((t) => `${formatMonth(t.month)} (${formatMoney(t.amount)})`).join(', ')}`)],
+    () => {
+      state.transfers = [...records, ...state.transfers].sort((a, b) => (b.date === a.date ? String(b.createdAt).localeCompare(String(a.createdAt)) : b.date.localeCompare(a.date)));
+    },
+    { type: 'transfer', id: records[0].id },
+  );
+  return records;
+}
+
+/** Assign a transfer to a different rental month (e.g. after upgrading older data). */
+export async function moveTransfer(id, month) {
+  const t = state.transfers.find((x) => x.id === id);
+  if (!t || t.status === 'reversed' || t.month === month) return;
+  if (!isMonthKey(month)) throw new Error('Choose a rental month.');
+  assertMonthsOpen([t.month, month], 'move this transfer');
+  const next = { ...t, month, updatedAt: nowIso() };
   const member = state.settings.members.find((m) => m.id === t.memberId) || { id: OTHERS_ID };
   await commit(
-    [{ store: 'transfers', type: 'put', value: t }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
-    [logEntry('transfer.create', 'transfer', t.id, `Transferred ${formatMoney(t.amount)} to ${memberLabel(member)}`)],
+    [{ store: 'transfers', type: 'put', value: next }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('transfer.move', 'transfer', id, `Moved transfer of ${formatMoney(t.amount)} to ${memberLabel(member)} from ${formatMonth(t.month)} to ${formatMonth(month)}`)],
     () => {
-      state.transfers = [t, ...state.transfers].sort((a, b) => (b.date === a.date ? String(b.createdAt).localeCompare(String(a.createdAt)) : b.date.localeCompare(a.date)));
+      state.transfers = state.transfers.map((x) => (x.id === id ? next : x));
     },
-    { type: 'transfer', id: t.id },
+    { type: 'transfer', id },
   );
-  return t;
 }
 
 export async function reverseTransfer(id, reason) {
   const t = state.transfers.find((x) => x.id === id);
   if (!t || t.status === 'reversed') return;
+  assertMonthsOpen([t.month], 'reverse this transfer');
   const next = { ...t, status: 'reversed', reversedAt: nowIso(), reversalReason: (reason || '').trim(), updatedAt: nowIso() };
   const member = state.settings.members.find((m) => m.id === t.memberId) || { id: OTHERS_ID };
   await commit(
     [{ store: 'transfers', type: 'put', value: next }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
-    [logEntry('transfer.reverse', 'transfer', id, `Reversed transfer of ${formatMoney(t.amount)} to ${memberLabel(member)}${reason ? ` — ${reason}` : ''}`)],
+    [logEntry('transfer.reverse', 'transfer', id, `Reversed transfer of ${formatMoney(t.amount)} to ${memberLabel(member)} for ${formatMonth(t.month)}${reason ? ` — ${reason}` : ''}`)],
     () => {
       state.transfers = state.transfers.map((x) => (x.id === id ? next : x));
     },
     { type: 'transfer', id },
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Monthly settlement: adjustments, carry-forward, closing             */
+/* ------------------------------------------------------------------ */
+
+export async function saveAdjustment(input) {
+  const existing = input.id ? state.adjustments.find((a) => a.id === input.id) : null;
+  const ts = nowIso();
+  const adj = {
+    id: existing?.id || uid(),
+    month: input.month,
+    type: input.type,
+    fromMemberId: input.fromMemberId || null,
+    toMemberId: input.toMemberId || null,
+    amount: input.amount,
+    reason: (input.reason || '').trim(),
+    notes: (input.notes || '').trim(),
+    date: input.date || todayISO(),
+    status: 'active',
+    createdAt: existing?.createdAt || ts,
+    updatedAt: ts,
+  };
+  const errors = validateAdjustment(adj, state.settings.members);
+  if (errors.length) throw new Error(errors[0]);
+  assertMonthsOpen([adj.month, ...(existing ? [existing.month] : [])], 'change its adjustments');
+  const name = (id) => memberLabel(state.settings.members.find((m) => m.id === id) || { id });
+  const who = [adj.fromMemberId ? `from ${name(adj.fromMemberId)}` : '', adj.toMemberId ? `to ${name(adj.toMemberId)}` : ''].filter(Boolean).join(' ');
+  await commit(
+    [{ store: 'adjustments', type: 'put', value: adj }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry(existing ? 'adjustment.update' : 'adjustment.create', 'adjustment', adj.id, `${existing ? 'Edited' : 'Added'} ${adjustmentTypeLabel(adj.type).toLowerCase()} for ${formatMonth(adj.month)}: ${formatMoney(adj.amount)} ${who} — ${adj.reason}`, existing ? { before: existing, after: adj } : null)],
+    () => {
+      state.adjustments = existing ? state.adjustments.map((a) => (a.id === adj.id ? adj : a)) : [...state.adjustments, adj];
+    },
+    { type: 'adjustment', id: adj.id },
+  );
+  return adj;
+}
+
+export async function deleteAdjustment(id) {
+  const adj = state.adjustments.find((a) => a.id === id);
+  if (!adj || adj.status === 'deleted') return;
+  const linked = adj.linkId ? state.adjustments.filter((a) => a.linkId === adj.linkId && a.status !== 'deleted') : [adj];
+  assertMonthsOpen(linked.map((a) => a.month), 'remove this adjustment');
+  const ts = nowIso();
+  const updated = linked.map((a) => ({ ...a, status: 'deleted', deletedAt: ts, updatedAt: ts }));
+  await commit(
+    [...updated.map((a) => ({ store: 'adjustments', type: 'put', value: a })), ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('adjustment.delete', 'adjustment', id, `Removed ${adjustmentTypeLabel(adj.type).toLowerCase()} of ${formatMoney(adj.amount)} for ${formatMonth(adj.month)} — ${adj.reason}${linked.length > 1 ? ' (and its linked entry)' : ''}`, { removed: linked })],
+    () => {
+      const map = new Map(updated.map((a) => [a.id, a]));
+      state.adjustments = state.adjustments.map((a) => map.get(a.id) || a);
+    },
+    { type: 'adjustment', id },
+  );
+}
+
+/**
+ * Move an unpaid balance (or an overpayment) from one rental month to another,
+ * keeping a reference in both months. kind: 'balance' | 'overpayment'.
+ */
+export async function carryForward({ memberId, fromMonth, toMonth, amount, note = '', kind = 'balance' }) {
+  if (!isMonthKey(fromMonth) || !isMonthKey(toMonth) || fromMonth === toMonth) throw new Error('Choose a different month to carry the balance to.');
+  if (!Number.isInteger(amount) || amount <= 0) throw new Error('Enter the amount to carry forward.');
+  if (!state.settings.members.some((m) => m.id === memberId && !m.isMe)) throw new Error('Choose a family member.');
+  assertMonthsOpen([fromMonth, toMonth], 'carry a balance');
+  const ts = nowIso();
+  const linkId = uid();
+  const over = kind === 'overpayment';
+  // Unpaid balance: reduce it in the original month and add it to the target month.
+  // Overpayment: add it back in the original month and deduct it from the target month.
+  const out = over
+    ? { id: uid(), linkId, month: fromMonth, type: 'carry_in', fromMemberId: null, toMemberId: memberId, amount, reason: `Overpayment moved to ${formatMonth(toMonth)}`, notes: note, date: todayISO(), status: 'active', createdAt: ts, updatedAt: ts }
+    : { id: uid(), linkId, month: fromMonth, type: 'carry_out', fromMemberId: memberId, toMemberId: null, amount, reason: `Carried forward to ${formatMonth(toMonth)}`, notes: note, date: todayISO(), status: 'active', createdAt: ts, updatedAt: ts };
+  const inn = over
+    ? { id: uid(), linkId, month: toMonth, type: 'carry_out', fromMemberId: memberId, toMemberId: null, amount, reason: `Overpayment brought from ${formatMonth(fromMonth)}`, notes: note, date: todayISO(), status: 'active', createdAt: ts, updatedAt: ts }
+    : { id: uid(), linkId, month: toMonth, type: 'carry_in', fromMemberId: null, toMemberId: memberId, amount, reason: `Brought forward from ${formatMonth(fromMonth)}`, notes: note, date: todayISO(), status: 'active', createdAt: ts, updatedAt: ts };
+  const member = state.settings.members.find((m) => m.id === memberId);
+  await commit(
+    [{ store: 'adjustments', type: 'put', value: out }, { store: 'adjustments', type: 'put', value: inn }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('adjustment.carry', 'adjustment', linkId, `${over ? 'Moved overpayment of' : 'Carried'} ${formatMoney(amount)} ${over ? 'to' : 'owed to'} ${memberLabel(member)} from ${formatMonth(fromMonth)} to ${formatMonth(toMonth)}`)],
+    () => {
+      state.adjustments = [...state.adjustments, out, inn];
+    },
+    { type: 'adjustment', id: linkId },
+  );
+}
+
+export async function closeMonth(month, note = '') {
+  const s = monthSettlement(state, state.settings, month);
+  if (s.status === 'closed') return;
+  if (!s.allSettled) throw new Error('Settle every family member’s balance (transfer, carry forward or adjust) before closing the month.');
+  const prev = state.months.find((r) => r.month === month);
+  const rec = {
+    month,
+    status: 'closed',
+    closedAt: nowIso(),
+    note: (note || '').trim(),
+    history: [...(prev?.history || []), { action: 'closed', at: nowIso(), note: (note || '').trim() }],
+  };
+  await commit(
+    [{ store: 'months', type: 'put', value: rec }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('month.close', 'month', month, `Closed ${formatMonth(month, 'long')}: collected ${formatMoney(s.collected)}, all balances settled`)],
+    () => {
+      state.months = [...state.months.filter((r) => r.month !== month), rec];
+    },
+    { type: 'month', id: month },
+  );
+}
+
+export async function reopenMonth(month, reason = '') {
+  const prev = state.months.find((r) => r.month === month);
+  if (!prev || prev.status !== 'closed') return;
+  const rec = { ...prev, status: 'open', reopenedAt: nowIso(), history: [...(prev.history || []), { action: 'reopened', at: nowIso(), note: (reason || '').trim() }] };
+  await commit(
+    [{ store: 'months', type: 'put', value: rec }, ...settingsOpsFor({ backup: bumpBackupCounters() })],
+    [logEntry('month.reopen', 'month', month, `Reopened ${formatMonth(month, 'long')}${reason ? ` — ${reason}` : ''}`)],
+    () => {
+      state.months = state.months.map((r) => (r.month === month ? rec : r));
+    },
+    { type: 'month', id: month },
   );
 }
 
@@ -491,23 +708,32 @@ export async function saveDistribution({ members, statement, recalculatePast = f
   const logs = [logEntry('distribution.confirm', 'settings', 'members', `Confirmed distribution: ${members.map((m) => `${memberLabel(m)} ${m.weight / 100}`).join(', ')}`)];
   let recalculated = [];
   if (recalculatePast) {
-    recalculated = state.payments.map((p) => {
-      const property = state.properties.find((x) => x.id === p.propertyId);
-      return { ...p, shares: computeShares(p.amount, property, members) };
-    });
+    recalculated = state.payments
+      .filter((p) => !paymentMonths(p).some((m) => isMonthClosed(state, m)))
+      .map((p) => resplit(p, members));
     ops.push(...recalculated.map((p) => ({ store: 'payments', type: 'put', value: p })));
-    logs.push(logEntry('distribution.recalculate', 'payments', 'all', `Recalculated shares for ${recalculated.length} past payments`));
+    logs.push(logEntry('distribution.recalculate', 'payments', 'all', `Recalculated shares for ${recalculated.length} past payments (closed months unchanged)`));
   }
   await commit(ops, logs, () => {
-    if (recalculatePast) state.payments = recalculated.sort(paymentSort);
+    if (recalculatePast) {
+      const map = new Map(recalculated.map((p) => [p.id, p]));
+      state.payments = state.payments.map((p) => map.get(p.id) || p).sort(paymentSort);
+    }
   }, { type: 'settings' });
 }
 
-/** Recalculate stored shares (e.g. after changing a property's ownership). */
+function resplit(p, members) {
+  const property = state.properties.find((x) => x.id === p.propertyId);
+  if (!property) return p;
+  const allocations = allocationsWithShares(p.allocations || [], property, members);
+  return { ...p, allocations, shares: sumShares(allocations.map((a) => a.shares), members) };
+}
+
+/** Recalculate stored shares (e.g. after changing a property's ownership). Closed months are left unchanged. */
 export async function recalculateShares(propertyId = null) {
   const updated = state.payments
-    .filter((p) => !propertyId || p.propertyId === propertyId)
-    .map((p) => ({ ...p, shares: computeShares(p.amount, state.properties.find((x) => x.id === p.propertyId), state.settings.members) }));
+    .filter((p) => (!propertyId || p.propertyId === propertyId) && !paymentMonths(p).some((m) => isMonthClosed(state, m)))
+    .map((p) => resplit(p, state.settings.members));
   await commit(
     updated.map((p) => ({ store: 'payments', type: 'put', value: p })),
     [logEntry('distribution.recalculate', 'payments', propertyId || 'all', `Recalculated shares for ${updated.length} payment${updated.length === 1 ? '' : 's'}${propertyId ? ` of ${propName(propertyId)}` : ''}`)],
@@ -557,6 +783,8 @@ function exportableData() {
     properties: state.properties,
     payments: state.payments,
     transfers: state.transfers,
+    adjustments: state.adjustments,
+    months: state.months,
     log: state.log,
     settings: stripDeviceSettings(state.settings),
   };
@@ -573,7 +801,7 @@ export async function createSnapshot(reason) {
     id: uid(),
     createdAt: nowIso(),
     reason,
-    counts: { properties: state.properties.length, payments: state.payments.length, transfers: state.transfers.length },
+    counts: { properties: state.properties.length, payments: state.payments.length, transfers: state.transfers.length, adjustments: state.adjustments.length },
     data: structuredClone(exportableData()),
   };
   const all = (await db.getAll('snapshots')).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -596,20 +824,28 @@ export async function replaceAllData(data, { source = 'backup file', snapshotFir
   settings.setupComplete = true;
   settings.backup = { ...settings.backup, paymentsSinceBackup: 0, changesSinceBackup: 0 };
   const payments = data.payments.map((p) => {
-    if (p.shares) return p;
+    if ((p.allocations || []).every((a) => a.shares) && p.shares) return p;
     const property = data.properties.find((x) => x.id === p.propertyId);
-    return { ...p, shares: computeShares(p.amount, property, settings.members) };
+    if (!property) return p;
+    const allocations = allocationsWithShares(p.allocations || [], property, settings.members);
+    return { ...p, allocations, shares: sumShares(allocations.map((a) => a.shares), settings.members) };
   });
-  const restoreLog = logEntry('backup.restore', 'backup', source, `Restored ${data.properties.length} properties, ${data.payments.length} payments and ${data.transfers.length} transfers from ${source}`);
+  const adjustments = data.adjustments || [];
+  const months = data.months || [];
+  const restoreLog = logEntry('backup.restore', 'backup', source, `Restored ${data.properties.length} properties, ${data.payments.length} payments, ${data.transfers.length} transfers and ${adjustments.length} adjustments from ${source}`);
   const ops = [
     { store: 'properties', type: 'clear' },
     { store: 'payments', type: 'clear' },
     { store: 'transfers', type: 'clear' },
+    { store: 'adjustments', type: 'clear' },
+    { store: 'months', type: 'clear' },
     { store: 'log', type: 'clear' },
     { store: 'settings', type: 'clear' },
     ...data.properties.map((v) => ({ store: 'properties', type: 'put', value: v })),
     ...payments.map((v) => ({ store: 'payments', type: 'put', value: v })),
     ...data.transfers.map((v) => ({ store: 'transfers', type: 'put', value: v })),
+    ...adjustments.map((v) => ({ store: 'adjustments', type: 'put', value: v })),
+    ...months.map((v) => ({ store: 'months', type: 'put', value: v })),
     ...data.log.map((v) => ({ store: 'log', type: 'put', value: v })),
     { store: 'log', type: 'put', value: restoreLog },
     ...Object.entries(settings).map(([key, value]) => ({ store: 'settings', type: 'put', value: { key, value } })),
@@ -621,10 +857,12 @@ export async function replaceAllData(data, { source = 'backup file', snapshotFir
 
 /** Erase everything on this device (used by "Erase all data"). */
 export async function eraseAll() {
-  await db.write(['properties', 'payments', 'transfers', 'log', 'settings', 'snapshots'].map((s) => ({ store: s, type: 'clear' })));
+  await db.write(['properties', 'payments', 'transfers', 'adjustments', 'months', 'log', 'settings', 'snapshots'].map((s) => ({ store: s, type: 'clear' })));
   state.properties = [];
   state.payments = [];
   state.transfers = [];
+  state.adjustments = [];
+  state.months = [];
   state.log = [];
   state.settings = structuredClone(DEFAULT_SETTINGS);
   state.settings.meta.createdAt = nowIso();

@@ -74,6 +74,26 @@ export function computeShares(amount, property, members) {
   return result;
 }
 
+/** Add several share objects together (used to total allocation-level shares). */
+export function sumShares(list, members) {
+  const out = { family: 0, others: 0, members: Object.fromEntries(members.map((m) => [m.id, 0])) };
+  for (const s of list) {
+    if (!s) continue;
+    out.family += s.family || 0;
+    out.others += s.others || 0;
+    for (const m of members) out.members[m.id] += s.members?.[m.id] || 0;
+  }
+  return out;
+}
+
+/**
+ * Split each allocation (the part of a payment applied to one rental month) separately,
+ * so every rental month has its own exact shares. The payment's total shares are the sum.
+ */
+export function allocationsWithShares(allocations, property, members) {
+  return allocations.map((a) => ({ key: a.key, amount: a.amount, shares: computeShares(a.amount, property, members) }));
+}
+
 /** Standalone calculator: amount + ownership % + weights. */
 export function calculateSplit(amount, members, familyBp = 10000) {
   return computeShares(amount, { ownership: { familyBp, scheme: 'default' } }, members);

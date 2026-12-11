@@ -16,6 +16,7 @@ export function openReminderAction(r) {
   if (a.kind === 'receive') openReceive({ propertyId: a.id });
   else if (a.kind === 'increase' || a.kind === 'property') location.hash = `property/${a.id}`;
   else if (a.kind === 'member') location.hash = `member/${a.id}`;
+  else if (a.kind === 'settlement') location.hash = `settlement/${a.id}`;
   else if (a.kind === 'backup') location.hash = 'backup';
 }
 

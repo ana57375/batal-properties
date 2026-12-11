@@ -10,6 +10,7 @@ import { OPENING, paymentLateness } from '../core/ledger.js';
 import { memberLabel, OTHERS_ID } from '../core/shares.js';
 import { openReceive } from './receive.js';
 import { openShareDistribution } from './shareDistribution.js';
+import { rentalMonthOf } from '../core/settlement.js';
 
 export function openPaymentSheet(id) {
   const st = store.getState();
@@ -26,7 +27,7 @@ export function openPaymentSheet(id) {
       <div class="mt8">${reversed ? '<span class="pill overdue">Reversed</span>' : late ? `<span class="pill partial">Late · ${late} days</span>` : '<span class="pill paid">Recorded</span>'}</div>
     </div>
     ${reversed ? `<div class="banner warn mt12">${icon('info')}<div>Reversed ${esc(formatDate((pay.reversedAt || '').slice(0, 10)))}${pay.reversalReason ? ` — ${esc(pay.reversalReason)}` : ''}. It no longer counts toward balances or shares.</div></div>` : ''}
-    <p class="section-caption mt16">Applied to</p>
+    <p class="section-caption mt16">Applied to rental months</p>
     <div class="list">
       ${pay.allocations.map((a) => `<div class="row"><div class="row-main"><div class="row-title">${esc(a.key === OPENING ? 'Previous balance' : formatMonth(a.key, 'long'))}</div></div><div class="row-value strong">${esc(formatMoney(a.amount))}</div></div>`).join('')}
     </div>
@@ -37,12 +38,12 @@ export function openPaymentSheet(id) {
       ${pay.note ? `<div class="row"><div class="row-main"><div class="row-title">Note</div><div class="row-sub">${esc(pay.note)}</div></div></div>` : ''}
       <div class="row"><div class="row-main"><div class="row-title">Recorded</div></div><div class="row-value">${esc(formatDate(pay.createdAt.slice(0, 10)))} ${esc(pay.createdAt.slice(11, 16))}</div></div>
     </div>
-    <p class="section-caption mt16">Family shares of this payment</p>
+    <p class="section-caption mt16">Original family shares of this payment</p>
     <div class="list">
       ${members.map((m) => `<div class="row"><div class="row-main"><div class="row-title">${esc(memberLabel(m))}</div></div><div class="row-value strong">${esc(formatMoney(pay.shares?.members?.[m.id] || 0))}</div></div>`).join('')}
       ${pay.shares?.others ? `<div class="row"><div class="row-main"><div class="row-title">${esc(memberLabel({ id: OTHERS_ID }))}</div></div><div class="row-value strong">${esc(formatMoney(pay.shares.others))}</div></div>` : ''}
     </div>
-    <p class="section-foot">Shares always add up exactly to the amount received.</p>
+    <p class="section-foot">Each rental month is split separately and the shares add up exactly to the amount received. Adjustments and transfers are handled per month in Monthly Settlement.</p>
     <div class="btn-stack mt24">
       ${reversed
     ? '<button class="btn secondary" data-restore>Restore payment</button>'
@@ -57,7 +58,8 @@ export function openPaymentSheet(id) {
     onMount(api) {
       api.q('[data-share-wa]')?.addEventListener('click', () => {
         api.close();
-        setTimeout(() => openShareDistribution({ scope: { type: 'payment', paymentId: pay.id } }), 250);
+        const months = [...new Set(pay.allocations.map((a) => rentalMonthOf(a.key, property)))];
+        setTimeout(() => openShareDistribution({ scope: months.length === 1 ? { type: 'month', month: months[0] } : { type: 'payment', paymentId: pay.id } }), 250);
       });
       api.q('[data-edit]')?.addEventListener('click', () => {
         api.close();

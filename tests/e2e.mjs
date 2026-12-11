@@ -29,7 +29,7 @@ const shot = (n) => page.screenshot({ path: `shots/${n}.png` });
 const sleep = (ms) => page.waitForTimeout(ms);
 const state = () => page.evaluate(async () => {
   const s = (await import('/js/data/store.js')).getState();
-  return JSON.parse(JSON.stringify({ properties: s.properties, payments: s.payments, transfers: s.transfers, settings: s.settings, log: s.log }));
+  return JSON.parse(JSON.stringify({ properties: s.properties, payments: s.payments, transfers: s.transfers, adjustments: s.adjustments, months: s.months, settings: s.settings, log: s.log }));
 });
 const sheet = () => page.locator('.sheet.show').last();
 const toastText = async () => (await page.locator('.toast').last().textContent()) || '';
@@ -143,10 +143,10 @@ await sheet().locator('[data-done]').click();
 await sleep(500);
 s = await state();
 assert.equal(s.payments.length, 1);
-assert.deepEqual(s.payments[0].allocations, [{ key: 'opening', amount: 250000 }, { key: '2026-10', amount: 1000000 }, { key: '2026-11', amount: 1000000 }]);
+assert.deepEqual(s.payments[0].allocations.map(({ key, amount }) => ({ key, amount })), [{ key: 'opening', amount: 250000 }, { key: '2026-10', amount: 1000000 }, { key: '2026-11', amount: 1000000 }]);
 const sh0 = s.payments[0].shares;
 assert.equal(Object.values(sh0.members).reduce((a, b) => a + b, 0) + sh0.others, 2250000);
-assert.deepEqual(sh0.members, { me: 750000, brother: 750000, sister1: 375000, sister2: 375000 });
+assert.deepEqual(sh0.members, { me: 749999, brother: 749999, sister1: 375001, sister2: 375001 }, 'each rental month split separately; totals still reconcile');
 ok('Quick Receive: previous balance + 2 late months in one payment, auto amount, exact shares');
 
 // Partial payment for the shop (50% ownership)
@@ -225,7 +225,7 @@ await sheet().locator('[data-sheet-close]').click();
 await sleep(500);
 s = await state();
 const adv = s.payments.find((p) => p.amount === 2500000);
-assert.deepEqual(adv.allocations, [{ key: '2026-12', amount: 1000000 }, { key: '2027-01', amount: 1000000 }, { key: '2027-02', amount: 500000 }]);
+assert.deepEqual(adv.allocations.map(({ key, amount }) => ({ key, amount })), [{ key: '2026-12', amount: 1000000 }, { key: '2027-01', amount: 1000000 }, { key: '2027-02', amount: 500000 }]);
 ok('Advance payment spills into Jan–Feb 2027; Share on WhatsApp preview as image (default), text (no private data) and PDF');
 
 // Undo right after recording
@@ -280,23 +280,40 @@ await page.goto(`${BASE}#shares`);
 await sleep(500);
 await shot('13-shares');
 const payable = await page.locator('.hero-amount').textContent();
-// siblings' entitlement: brother+sister1+sister2 of all payments
-const totalSiblings = s.payments.filter((p) => p.status !== 'reversed').reduce((a, p) => a + p.shares.members.brother + p.shares.members.sister1 + p.shares.members.sister2, 0) + s.payments.reduce((a, p) => a + p.shares.others, 0);
-assert.equal(payable.replace(/\s/g, ''), `EGP${(totalSiblings / 100).toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
+// Payable now = siblings' and co-owners' shares of rent for rental months up to December (advance rent for Jan/Feb is held)
+const props0 = new Map(s.properties.map((p) => [p.id, p]));
+let totalSiblings = 0;
+for (const p of s.payments.filter((x) => x.status !== 'reversed')) {
+  for (const a of p.allocations) {
+    const month = a.key === 'opening' ? '2026-09' : a.key;
+    if (month > '2026-12') continue;
+    totalSiblings += a.shares.members.brother + a.shares.members.sister1 + a.shares.members.sister2 + a.shares.others;
+  }
+}
+void props0;
+assert.equal(payable.replace(/\s/g, ''), `EGP${(totalSiblings / 100).toLocaleString('en-US', { minimumFractionDigits: totalSiblings % 100 ? 2 : 0, maximumFractionDigits: 2 })}`);
 await page.click('[data-transfer]');
 await sleep(400);
 await sheet().locator('[data-member="sister1"]').click();
-await sleep(100);
+await sleep(150);
 const due = await sheet().locator('[data-amount]').inputValue();
+// Oldest open rental month is pre-selected; add October and November too
+await sheet().locator('[data-month="2026-10"]').click();
+await sheet().locator('[data-month="2026-11"]').click();
+await sleep(100);
 await sheet().locator('[data-amount]').fill('3000');
+await sleep(100);
+assert.match(await sheet().locator('[data-preview]').textContent(), /Sep 2026 EGP 416\.67.*Oct 2026 EGP 1,666\.67.*Nov 2026 EGP 916\.66/);
+await shot('13c-transfer-months');
 await sheet().locator('[data-save]').click();
 await sleep(500);
 s = await state();
-assert.equal(s.transfers.length, 1);
-assert.equal(s.transfers[0].amount, 300000);
+assert.equal(s.transfers.length, 3, 'one lump sum split across rental months');
+assert.deepEqual(s.transfers.map((t) => t.month).sort(), ['2026-09', '2026-10', '2026-11']);
+assert.equal(s.transfers.reduce((a, t) => a + t.amount, 0), 300000);
 const incomeAfter = s.payments.reduce((a, p) => a + p.amount, 0);
 assert.equal(incomeAfter, 2250000 + 500000 + 2500000, 'transfers are not income');
-ok(`Transfer of 3,000 to Mona recorded (balance was ${due}); income unchanged`);
+ok(`Transfer of 3,000 to Mona split across Sep–Nov rental months (oldest month due was ${due}); income unchanged`);
 
 // Consolidated monthly statement from the Shares tab
 await page.goto(`${BASE}#shares`);
@@ -325,10 +342,19 @@ await page.goto(`${BASE}#member/sister1`);
 await sleep(500);
 await shot('14-member-profile');
 const memberKv = (await page.locator('.kv-grid').textContent()).replace(/\s+/g, ' ');
-assert.match(memberKv, /Transferred\s*EGP 3,000/);
+const monaBal = await page.evaluate(async () => {
+  const st = (await import('/js/data/store.js')).getState();
+  const b = (await import('/js/core/settlement.js')).familyBalances(st, st.settings, '2026-12-11').byMember.sister1;
+  return { net: b.net, transferred: b.transferred, remaining: b.remaining, held: b.heldAhead || 0, overpaid: b.overpaid };
+});
+assert.equal(monaBal.transferred, 300000);
+assert.ok(monaBal.held > 0, 'advance rent for Jan/Feb is held, not payable yet');
+assert.equal(monaBal.remaining, monaBal.net - 300000 - monaBal.held + monaBal.overpaid);
+assert.match(memberKv + await page.locator('#view').textContent(), /held from rent paid in advance/);
+assert.match(memberKv, /Remaining/);
 await page.click('[data-pdf]');
 await sleep(300);
-await page.locator('.dialog-btn', { hasText: 'All time' }).click();
+await page.locator('.dialog-btn', { hasText: 'All months' }).click();
 await page.waitForSelector('[data-download]', { timeout: 15000 });
 await sleep(300);
 await shot('15-statement-ready');
@@ -352,11 +378,11 @@ const [csvDl] = await Promise.all([
 await csvDl.saveAs(`downloads/${csvDl.suggestedFilename()}`);
 const csv = readFileSync(`downloads/${csvDl.suggestedFilename()}`, 'utf8');
 assert.ok(csv.startsWith('﻿'));
-assert.match(csv, /Maadi Flat 3,Ahmed Hassan,1 Dec 2026,10000\.00,10000\.00,0\.00,Paid/);
-assert.match(csv, /Downtown Shop,محمد علي,5 Dec 2026,15000\.00,5000\.00,10000\.00,Partial/);
+assert.match(csv, /Maadi Flat 3,Ahmed Hassan,10000\.00,10000\.00,0\.00,Paid/);
+assert.match(csv, /Downtown Shop,محمد علي,15000\.00,5000\.00,10000\.00,Partial/);
 await sheet().locator('[data-sheet-close]').click();
 await sleep(400);
-for (const id of ['annual', 'statement', 'outstanding', 'distribution', 'increases', 'expected', 'growth']) {
+for (const id of ['annual', 'statement', 'outstanding', 'settlement', 'distribution', 'increases', 'expected', 'growth']) {
   await page.goto(`${BASE}#report/${id}`);
   await sleep(350);
   const title = await page.locator('.report-head h2').textContent();
@@ -377,7 +403,7 @@ await sleep(500);
 const outTotal = await page.locator('table.rep tr.total').first().textContent();
 // Outstanding: shop 10,000 (Dec) + office 8,800 (Dec) = 18,800
 assert.match(outTotal.replace(/\s+/g, ' '), /18,800\.00/);
-ok('All 8 reports render; CSV (UTF-8 BOM, Arabic) and PDF exports verified; outstanding = 18,800');
+ok('All 9 reports render; CSV (UTF-8 BOM, Arabic) and PDF exports verified; outstanding = 18,800');
 
 /* ---------- Reminders & calendar ---------- */
 await page.goto(`${BASE}#reminders`);
@@ -421,6 +447,120 @@ const rev = s.payments.find((p) => p.id === shopPay.id);
 assert.equal(rev.status, 'reversed');
 assert.equal(rev.reversalReason, 'Recorded in error');
 ok('Payment edited (5,000 → 6,000, logged with before/after) then reversed with reason (kept in history)');
+
+/* ---------- Monthly settlement: adjustments, transfers, carry forward, close ---------- */
+const settleState = async (month) => page.evaluate(async (mo) => {
+  const st = (await import('/js/data/store.js')).getState();
+  const x = (await import('/js/core/settlement.js')).monthSettlement(st, st.settings, mo);
+  return { status: x.status, collected: x.collected, rows: x.rows.map((r) => ({ id: r.id, original: r.original, net: r.net, transferred: r.transferred, remaining: r.remaining, status: r.status })), others: x.others, reconciles: x.reconciles, canClose: x.canClose };
+}, month);
+await page.goto(`${BASE}#settlement/2026-12`);
+await sleep(600);
+let dec = await settleState('2026-12');
+assert.equal(dec.collected, 1000000, 'December rent = Maadi December part of the advance payment');
+await page.click('[data-add-adj]');
+await sleep(400);
+await sheet().locator('[data-type]').selectOption('debt');
+await sleep(150);
+await sheet().locator('[data-from]').selectOption('brother');
+await sheet().locator('[data-to]').selectOption('sister1');
+await sheet().locator('[data-amount]').fill('2000');
+await sheet().locator('[data-reason]').fill('Loan repayment');
+await sheet().locator('[data-notes]').fill('private: borrowed in March');
+await sleep(100);
+await shot('37-adjustment-form');
+await sheet().locator('[data-save]').click();
+await sleep(500);
+await page.click('[data-add-adj]');
+await sleep(400);
+await sheet().locator('[data-type]').selectOption('credit');
+await sleep(150);
+await sheet().locator('[data-to]').selectOption('sister2');
+await sheet().locator('[data-amount]').fill('500');
+await sheet().locator('[data-reason]').fill('Birthday gift');
+await sheet().locator('[data-save]').click();
+await sleep(500);
+dec = await settleState('2026-12');
+const r = (id) => dec.rows.find((x) => x.id === id);
+assert.equal(r('brother').net, r('brother').original - 200000);
+assert.equal(r('sister1').net, r('sister1').original + 200000);
+assert.equal(r('sister2').net, r('sister2').original + 50000);
+assert.ok(dec.reconciles.shares && dec.reconciles.net);
+await shot('38-settlement-adjusted');
+// Pay Omar in full for December
+await page.click('[data-pay="brother"]');
+await sleep(500);
+assert.equal(await sheet().locator('.chip.on .c-top').first().textContent(), 'Dec 2026');
+await sheet().locator('[data-save]').click();
+await sleep(500);
+// Carry Mona's December balance to January
+const monaDecDue = r('sister1').remaining;
+await page.click('[data-settle="sister1"]');
+await sleep(400);
+await page.locator('.dialog-btn', { hasText: 'Carry forward to another month' }).click();
+await sleep(500);
+await sheet().locator('[data-ok]').click();
+await sleep(500);
+// Pay Sara
+await page.click('[data-pay="sister2"]');
+await sleep(500);
+await sheet().locator('[data-save]').click();
+await sleep(600);
+dec = await settleState('2026-12');
+assert.deepEqual(dec.rows.filter((x) => x.id !== 'me').map((x) => x.remaining), [0, 0, 0]);
+assert.equal(dec.status, 'settled');
+assert.ok(dec.canClose);
+const jan = await settleState('2027-01');
+assert.equal(jan.rows.find((x) => x.id === 'sister1').net, jan.rows.find((x) => x.id === 'sister1').original + monaDecDue, 'balance brought forward to January keeps its amount');
+await shot('39-settlement-settled');
+// Share the monthly distribution (image default; descriptions on, notes off)
+await page.click('.hero [data-share-month]');
+await page.waitForSelector('.sheet.show img.preview-img', { timeout: 15000 });
+await sleep(400);
+await shot('40-month-share-image');
+const [mPng] = await Promise.all([page.waitForEvent('download'), sheet().locator('[data-alt]').click()]);
+await mPng.saveAs('downloads/december-distribution.png');
+await sheet().locator('[data-format="text"]').click();
+await sleep(200);
+let mText = await sheet().locator('.wa-bubble').textContent();
+assert.match(mText, /Rent for December 2026/);
+assert.match(mText, /1\) Ownership shares \(original\)/);
+assert.match(mText, /2\) Settlement/);
+assert.match(mText, /Debt settlement: Omar Mahmoud → Mona Mahmoud · EGP 2,000 — Loan repayment/);
+assert.ok(!mText.includes('borrowed in March'), 'private notes hidden by default');
+await sheet().locator('.toggle:has([data-opt="includeNotes"])').click();
+await sleep(300);
+mText = await sheet().locator('.wa-bubble').textContent();
+assert.match(mText, /borrowed in March/);
+await sheet().locator('.toggle:has([data-opt="includeAdjustments"])').click();
+await sleep(300);
+mText = await sheet().locator('.wa-bubble').textContent();
+assert.ok(!mText.includes('Loan repayment'), 'descriptions can be hidden');
+await sheet().locator('[data-format="pdf"]').click();
+await page.waitForSelector('.sheet.show img.preview-img', { timeout: 15000 });
+const [mPdf] = await Promise.all([page.waitForEvent('download'), sheet().locator('[data-alt]').click()]);
+await mPdf.saveAs('downloads/december-distribution.pdf');
+execSync('pdftoppm -png -r 70 -f 1 -l 1 downloads/december-distribution.pdf shots/41-month-distribution-pdf');
+await sheet().locator('[data-sheet-close]').click();
+await sleep(400);
+// Close December, then confirm it is locked for new rent
+await page.click('[data-close]');
+await sleep(300);
+await page.click('[data-ok]');
+await sleep(600);
+dec = await settleState('2026-12');
+assert.equal(dec.status, 'closed');
+await shot('42-settlement-closed');
+await page.goto(`${BASE}#home`);
+await sleep(400);
+await page.click('.hero [data-action="open-receive"]');
+await sleep(400);
+await sheet().locator(`[data-pick="${office.id}"]`).click();
+await sleep(300);
+assert.equal(await sheet().locator('[data-locked="2026-12"]').count(), 1, 'closed month is locked in Receive');
+await sheet().locator('[data-sheet-close]').click();
+await sleep(400);
+ok('Monthly settlement: debt & extra-payment adjustments, transfers, carry forward to January, WhatsApp month statement (notes/descriptions toggles), close month locks it');
 
 /* ---------- Backup, persistence, restore ---------- */
 await page.goto(`${BASE}#backup`);
@@ -499,7 +639,9 @@ await sleep(1200);
 s = await state();
 assert.equal(s.properties.length, 3);
 assert.equal(s.payments.length, before.payments.length);
-assert.equal(s.transfers.length, 1);
+assert.equal(s.transfers.filter((t) => t.status !== 'reversed').length, 5);
+assert.equal(s.adjustments.filter((a) => a.status !== 'deleted').length, 4, 'debt + credit + carry pair restored');
+assert.equal(s.months.find((m) => m.month === '2026-12')?.status, 'closed', 'closed month restored');
 assert.equal(s.settings.members[2].name, 'Mona Mahmoud');
 assert.ok(s.log.some((l) => l.action === 'backup.restore'));
 ok('Erase all → restore encrypted backup from file (wrong password rejected, integrity verified)');
@@ -574,8 +716,21 @@ await shot('32-receive-dark');
 await sheet().locator('[data-sheet-close]').click();
 ok('Dark mode renders');
 
-/* ---------- Quarterly tenant ---------- */
+/* ---------- Reopen a closed month ---------- */
 await page.emulateMedia({ colorScheme: 'light' });
+await page.goto(`${BASE}#settlement/2026-12`);
+await sleep(500);
+await page.click('[data-reopen]');
+await sleep(300);
+await page.locator('.dialog-msg input').fill('Late correction');
+await page.click('[data-ok]');
+await sleep(600);
+s = await state();
+assert.equal(s.months.find((m) => m.month === '2026-12').status, 'open');
+assert.ok(s.log.some((l) => l.action === 'month.reopen'));
+ok('Closed month reopened for corrections (logged)');
+
+/* ---------- Quarterly tenant ---------- */
 await page.goto(`${BASE}#properties`);
 await sleep(400);
 await addProperty({ name: 'Zamalek Villa', tenant: 'Quarterly Tenant', rent: '30,000', dueDay: 1, contractStart: '2025-12-01', track: '2026-12', freq: 3, periodStart: '2026-12', shot: '33-quarterly-form' });

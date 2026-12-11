@@ -11,7 +11,9 @@ import {
 } from '../core/ledger.js';
 import { upcomingIncrease } from '../core/rent.js';
 import { computeReminders } from '../core/reminders.js';
-import { memberBalances, memberLabel, meMember } from '../core/shares.js';
+import { memberLabel, meMember } from '../core/shares.js';
+import { familyBalances, monthCollections, monthSettlement } from '../core/settlement.js';
+import { statusPillHtml } from './settlement.js';
 import { page, statTile, emptyState, rerenderView } from './components.js';
 import { openReminderAction } from './reminders.js';
 
@@ -64,10 +66,15 @@ function render(params, { state, settings, today }) {
   const period = periodOf(today);
   const m = computePeriodMetrics(state, period, today, { graceDays: settings.reminders?.graceDays || 0, meId: me.id });
   const out = outstandingSummary(state, today, { graceDays: settings.reminders?.graceDays || 0 });
-  const bal = memberBalances(state.payments, state.transfers, settings.members);
+  const bal = familyBalances(state, settings, today);
+  // My original share of rent for the selected rental months (never by receipt date)
+  const myShare = m.months.reduce((sum, mk) => sum + (monthCollections(state, settings, mk).original[me.id] || 0), 0);
+  const settleMonth = period.type === 'month' ? period.month : monthOf(today);
+  const settle = monthSettlement(state, settings, settleMonth, today);
+  const olderDue = bal.perMonth.filter((x) => x.month < settleMonth && x.totals.remaining > 0 && x.status !== 'closed');
   const pct = m.expected ? Math.min(100, Math.round((m.collected / m.expected) * 1000) / 10) : 0;
   const chartYear = period.type === 'year' ? period.year : period.type === 'month' ? yearOf(period.month) : yearOf(today);
-  const yearIncome = computePeriodMetrics(state, { type: 'year', year: yearOf(today) }, today, { meId: me.id }).received;
+  const yearIncome = computePeriodMetrics(state, { type: 'year', year: yearOf(today) }, today, { meId: me.id }).collected;
   const incs = active
     .map((p) => ({ p, inc: upcomingIncrease(p, today) }))
     .filter((x) => x.inc)
@@ -76,7 +83,7 @@ function render(params, { state, settings, today }) {
   const stepDisabledNext = period.type === 'all'
     || (period.type === 'month' && ui.month >= addMonths(monthOf(today), 12))
     || (period.type === 'year' && ui.year >= yearOf(today) + 1);
-  const receivedLabel = period.type === 'month' ? `Received in ${formatMonthName(period.month)}` : period.type === 'year' ? `Received in ${period.year}` : 'Received (all time)';
+  const receivedLabel = period.type === 'month' ? `Cash received in ${formatMonthName(period.month)}` : period.type === 'year' ? `Cash received in ${period.year}` : 'Cash received (all time)';
   const body = `
     <div class="period">
       <div class="seg" role="tablist">
@@ -90,7 +97,7 @@ function render(params, { state, settings, today }) {
     </div>
 
     <section class="hero">
-      <div class="hero-label"><span>Collected · ${esc(periodName(period, today))}</span><span>${pct}%</span></div>
+      <div class="hero-label"><span>Rent collected for ${esc(periodName(period, today))}</span><span>${pct}%</span></div>
       <div class="hero-amount">${moneyHtml(m.collected)}</div>
       <div class="hero-sub">of <b>${esc(formatMoney(m.expected))}</b> expected rent</div>
       <div class="hero-progress"><span style="width:${pct}%"></span></div>
@@ -104,6 +111,17 @@ function render(params, { state, settings, today }) {
       </div>
     </section>
 
+    <div class="section">
+      <button class="card" data-href="settlement/${esc(settleMonth)}" style="display:block;width:100%;text-align:left">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+          <div><div class="chart-title">${esc(formatMonth(settleMonth, 'long'))} settlement</div>
+          <div class="small muted" style="margin-top:2px">Rent for the month ${esc(formatMoney(settle.collected))} · remaining to family <b style="color:${settle.totals.remaining ? 'var(--orange)' : 'var(--green)'}">${esc(formatMoney(settle.totals.remaining))}</b></div></div>
+          ${statusPillHtml(settle.status)}
+        </div>
+        ${olderDue.length ? `<div class="small" style="margin-top:8px;color:var(--orange)">${icon('alert')} Earlier months still open: ${olderDue.slice(0, 3).map((x) => `${esc(formatMonth(x.month))} (${esc(formatMoney(x.totals.remaining, { currency: false }))})`).join(', ')}</div>` : ''}
+      </button>
+    </div>
+
     ${urgent.length ? `
       <div class="section">
         <div class="section-head"><h2 class="section-title">Needs attention</h2><a class="section-link" href="#reminders">See all</a></div>
@@ -111,12 +129,12 @@ function render(params, { state, settings, today }) {
       </div>` : ''}
 
     <div class="stats">
-      ${statTile({ label: receivedLabel, value: m.received, sub: `${m.paymentsCount} payment${m.paymentsCount === 1 ? '' : 's'}`, href: 'payments' })}
-      ${statTile({ label: `${firstName}'s share`, value: m.myShare, sub: period.type === 'month' ? 'of rent received' : 'of rent received', href: `member/${me.id}` })}
+      ${statTile({ label: `${firstName}'s share`, value: myShare, sub: period.type === 'month' ? `of ${formatMonthName(period.month)} rent collected` : 'of rent collected', href: `member/${me.id}` })}
+      ${statTile({ label: receivedLabel, value: m.received, sub: `${m.paymentsCount} payment${m.paymentsCount === 1 ? '' : 's'} · by receipt date`, href: 'payments' })}
       ${statTile({ label: 'Total outstanding', value: out.outstanding, sub: out.overdue ? `${esc(formatMoney(out.overdue))} overdue` : 'Nothing overdue', subClass: out.overdue ? 'red' : '', href: 'report/outstanding' })}
-      ${statTile({ label: `Income ${yearOf(today)}`, value: yearIncome, sub: 'rent received this year', href: 'report/annual' })}
+      ${statTile({ label: `Income ${yearOf(today)}`, value: yearIncome, sub: `rent collected for ${yearOf(today)}`, href: 'report/annual' })}
       ${statTile({ label: 'Active properties', value: `<span>${active.length}</span>`, sub: `${state.properties.length - active.length} archived`, href: 'properties' })}
-      ${statTile({ label: 'Payable to family', value: bal.payable, sub: 'collected, not yet transferred', href: 'shares' })}
+      ${statTile({ label: 'Payable to family', value: bal.payable, sub: 'net, all months', href: 'shares' })}
     </div>
 
     <div class="status-strip">
@@ -150,7 +168,7 @@ function render(params, { state, settings, today }) {
         <div class="chart-readout" data-readout="monthly"></div>
       </div>
       <div class="card chart-card">
-        <div class="chart-head"><div class="chart-title">Yearly rental income</div></div>
+        <div class="chart-head"><div class="chart-title">Yearly rental income</div><div class="chart-legend"><span>by rental year</span></div></div>
         <div class="chart" data-chart-id="yearly">${yearlyChart(state, today)}</div>
         <div class="chart-readout" data-readout="yearly"></div>
       </div>
@@ -212,7 +230,7 @@ function mount(root, params, { state, settings, today }) {
     if (!d || !yRead) return;
     const prev = yearlyData[i - 1];
     const growth = prev && prev.received ? ` · ${d.received >= prev.received ? '+' : ''}${(((d.received - prev.received) / prev.received) * 100).toFixed(1)}% vs ${prev.year}` : '';
-    yRead.innerHTML = `<span>${d.year}${d.year === yearOf(today) ? ' (to date)' : ''}</span><span>Received <b>${esc(formatMoney(d.received))}</b>${esc(growth)}</span>`;
+    yRead.innerHTML = `<span>${d.year}${d.year === yearOf(today) ? ' (to date)' : ''}</span><span>Collected <b>${esc(formatMoney(d.received))}</b>${esc(growth)}</span>`;
   };
   const sel = root.querySelector('[data-chart-id="monthly"] .col.sel');
   showMonthly(sel ? Number(sel.dataset.i) : 11);

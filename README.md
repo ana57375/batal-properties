@@ -78,24 +78,36 @@ This option is free and stays up permanently.
   - When adding or editing a property, choose how often rent is paid: **Monthly**, **Quarterly**, **6 months** or **Yearly**.
   - Enter the rent **per payment** (for example the quarterly amount). Set the first payment month and whether rent is paid in advance or at the end of each period.
   - The whole period is due on one date. Receive Rent pre-fills the full amount and selects all its months.
-  - Reminders, the dashboard and reports count each payment in the month it is due.
+  - Each payment is split across the months it covers, so every rental month gets its own share of the money.
   - The frequency can be changed until the first payment is recorded.
 - **Share on WhatsApp**
   - The **Share on WhatsApp** button appears right after you record a payment. It is also on each payment's details screen, and under Shares → Share.
   - You see a preview first. **Image** is the default. **PDF** and **Text** are also available.
   - Tap **Share on WhatsApp**, choose WhatsApp in the iOS share sheet, pick your family group, and send.
-  - Statements can cover one payment, a month, a year or a custom date range, for all properties or only the ones you choose.
-  - Statements never include tenant details, phone numbers, notes or bank references.
+  - Statements can cover one payment, one rental month, a year or a range of months. Months are never combined unless you choose a year or a range.
+  - A monthly statement shows the rent collected for each property, the original ownership shares, then the settlement: deductions, credits, net payable, transferred and remaining.
+  - You choose whether to include adjustment descriptions. Private notes are hidden unless you switch them on.
+  - Statements never include tenant details, phone numbers or bank references.
+- **Monthly settlement** (Shares → Monthly Settlement, or tap a month)
+  - Every rental month is kept separately. Rent is counted in the month it is **for**, never the month you received or distributed it. A payment received in December for October counts in October.
+  - Each month shows the rent collected per property, each member's original share, adjustments, net payable, transfers and what remains.
+  - **Adjustments:** deduction, additional payment, transfer between members, expense paid on someone's behalf, reimbursement, debt settlement or other. Example: if Omar owes Mona EGP 2,000, add one Debt settlement from Omar to Mona. Omar's payable goes down by 2,000 and Mona's goes up by 2,000. The original shares do not change.
+  - Net payable = original share + credits − deductions. Remaining = net payable − transfers.
+  - **Pay** records a full or partial transfer for that month. **Settle** lets you record a transfer, carry an unpaid balance forward to a later month (the original month is kept on record), or write it off with a reason.
+  - When everyone is settled you can **Close** the month. A closed month is locked against changes until you **Reopen** it.
+  - You can settle an earlier month at any time. Rent paid in advance for a future month is held, and becomes payable when that month arrives.
+  - **Share Monthly Distribution** sends that month's statement on WhatsApp.
 - **Shares tab**
-  - Shows what each family member is entitled to, what you have transferred to them, and their outstanding balance.
-  - Use **Record Transfer** to log a transfer. Transfers are kept separate from rent, so nothing is counted twice.
-  - Each family member has a profile page with a statement you can share as a PDF.
+  - Shows the total still to transfer across all months, each rental month with its status, and each family member's balance.
+  - Use **Record Transfer** to log a transfer. Choose the rental month(s) it is for; a lump sum covering several months is split oldest first. Transfers are kept separate from rent, so nothing is counted twice.
+  - Each family member has a profile page showing every rental month, their adjustments and transfers, and a statement you can share as a PDF.
 - **Rent increases**
   - The app reminds you 30 days and 7 days before an increase, and on the day.
   - Each property is set to either "Confirm manually" or "Apply automatically". Choose automatic only for increases explicitly agreed in the contract.
   - Payments from earlier months never change.
 - **Reports** (More → Reports)
-  - Eight reports: monthly collection, annual income, property statement, outstanding rent (with ageing), family distribution, increase history, expected vs actual, and year-over-year growth.
+  - Nine reports: monthly collection, monthly settlement, annual income, property statement, outstanding rent (with ageing), family distribution, increase history, expected vs actual, and year-over-year growth.
+  - Reports are by rental month. Cash received is shown separately by the date it was received.
   - You can filter them and export them to PDF or to an Excel-compatible CSV file.
 
 ### About the 2 : 2 : 1 : 1 distribution
@@ -106,7 +118,7 @@ The default shares follow the rule that a son receives twice a daughter's share,
 - Setup will not continue until you confirm the shares.
 - You can change names and shares in **More → Family & shares**.
 - Individual properties can have their own ownership percentage, for example 50% owned with someone outside the family, or their own custom shares.
-- Every payment is split to the piaster using the largest-remainder method, so the shares always add up exactly to the amount received.
+- Rent for each month is split to the piaster using the largest-remainder method, so the shares always add up exactly to the amount collected.
 
 ---
 
@@ -117,7 +129,8 @@ The default shares follow the rule that a son receives twice a daughter's share,
 
 What the backups include:
 
-- **Everything:** properties, tenants, payments, rent history, family members, transfers, settings and the activity log.
+- **Everything:** properties, tenants, payments, rent history, family members, transfers, adjustments, closed months, settings and the activity log.
+- Backups made by the earlier version can still be restored. After the update, existing transfers are assigned to the rental month of their date. If one belongs to a different month, open it under Shares and choose **Move to another rental month**.
 - **Timestamped file names**, for example `Batal-Properties-Backup_2026-12-11_09-30-00.json`.
 - **Optional password protection** with AES-256 encryption. There is no way to recover a forgotten backup password.
 - **A SHA-256 checksum.** A restore checks it, along with every record, before it replaces anything.
@@ -165,5 +178,5 @@ tests/                Unit tests (node --test) and the browser end-to-end script
 
 - Money is stored as whole piasters, so no floating-point rounding can creep into calculations.
 - After you change any file, run `node tools/build-sw.mjs` before uploading. It refreshes the offline cache version, so installed copies update.
-- `npm test` runs 30 unit tests of the financial core.
+- `npm test` runs 33 unit tests of the financial core.
 - `tests/e2e.mjs` runs a full browser walkthrough using Playwright.

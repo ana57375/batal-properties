@@ -15,7 +15,7 @@ import {
   propertyLedger, allocatePayment, monthOptions, defaultSelection, findPossibleDuplicates, computePeriodMetrics, outstandingSummary, OPENING, paymentLateness, monthlySeries,
 } from '../js/core/ledger.js';
 import {
-  computeShares, DEFAULT_MEMBERS, memberBalances, memberStatement, sharesReconcile, calculateSplit, shareFraction, memberByProperty,
+  computeShares, DEFAULT_MEMBERS, memberBalances, memberStatement, sharesReconcile, calculateSplit, shareFraction, memberByProperty, allocationsWithShares, sumShares,
 } from '../js/core/shares.js';
 import { computeReminders } from '../js/core/reminders.js';
 import { buildCalendar, foldLine, monthlyRule } from '../js/core/ics.js';
@@ -50,7 +50,8 @@ function makeProperty(over = {}) {
 }
 
 function makePayment(property, payments, amount, keys, receivedDate, today, extra = {}) {
-  const { allocations } = allocatePayment(property, payments, amount, keys, today);
+  const { allocations: raw } = allocatePayment(property, payments, amount, keys, today);
+  const allocations = allocationsWithShares(raw, property, members);
   return {
     id: `pay${++seq}`,
     propertyId: property.id,
@@ -59,7 +60,7 @@ function makePayment(property, payments, amount, keys, receivedDate, today, extr
     method: 'bank',
     reference: '',
     allocations,
-    shares: computeShares(amount, property, members),
+    shares: sumShares(allocations.map((a) => a.shares), members),
     status: 'active',
     createdAt: new Date().toISOString(),
     ...extra,
@@ -193,7 +194,7 @@ test('quick receive: full payment of the selected month', () => {
   const sel = defaultSelection(opts);
   assert.deepEqual(sel, ['2026-12']);
   const pay = makePayment(p, [], 1000000, sel, today, today);
-  assert.deepEqual(pay.allocations, [{ key: '2026-12', amount: 1000000 }]);
+  assert.deepEqual(pay.allocations.map(({ key, amount }) => ({ key, amount })), [{ key: '2026-12', amount: 1000000 }]);
   const l = propertyLedger(p, [pay], today);
   assert.equal(l.totals.outstanding, 0);
   assert.equal(l.charges[0].status, 'paid');
@@ -446,82 +447,184 @@ test('every report builds and totals reconcile', () => {
   const pays = [];
   for (const m of ['2026-01', '2026-02', '2026-03', '2026-04']) pays.push(makePayment(a, pays, 1000000, [m], `${m}-03`, today));
   pays.push(makePayment(b, pays, 2500000, ['2026-06'], '2026-06-02', today));
-  const state = { properties: [a, b], payments: pays, transfers: [{ id: 'tt', memberId: 'sister2', amount: 50000, date: '2026-05-01', status: 'active' }] };
+  const state = { properties: [a, b], payments: pays, transfers: [{ id: 'tt', memberId: 'sister2', amount: 50000, date: '2026-05-01', month: '2026-04', status: 'active' }], adjustments: [], months: [] };
   for (const r of REPORTS) {
     const rep = buildReport(r.id, state, settings, { propertyId: r.id === 'statement' ? a.id : 'all', memberId: 'all', month: '2026-04', year: 2026, from: '2026-01', to: '2026-12' }, today);
     assert.ok(rep.title && rep.sections.length >= 1, r.id);
     assert.ok(reportToCSV(rep).length > 10);
   }
   const annual = buildReport('annual', state, settings, { year: 2026, propertyId: 'all' }, today);
-  assert.equal(annual.sections[0].total.received, 6500000);
+  assert.equal(annual.sections[0].total.collected, 6500000);
   const st = buildReport('statement', state, settings, { propertyId: a.id, from: '2026-01', to: '2026-12' }, today);
   // 12 months rent + opening 3,000 minus 4 payments
   assert.equal(st.sections[0].total.balance, 12 * 1000000 + 300000 - 4000000);
   const dist = buildReport('distribution', state, settings, { memberId: 'all', from: '2026-01', to: '2026-12', propertyId: 'all' }, today);
   const sec = dist.sections[0];
   const othersRow = sec.rows.find((x) => x.member === 'Other co-owners');
-  assert.equal(othersRow.entitled, 625000);
-  assert.equal(sec.total.entitled, 6500000, 'members + co-owners = rent received');
+  assert.equal(othersRow.original, 625000);
+  assert.equal(sec.rows.reduce((t, x) => t + x.original, 0), 6500000 + 300000 * 0, 'members + co-owners = rent collected');
   const mem = buildReport('distribution', state, settings, { memberId: 'sister2', to: '2026-12' }, today);
   assert.equal(mem.title, 'Statement · Sara');
   const memTotal = mem.sections[0].total;
-  assert.equal(memTotal.credit - memTotal.debit, memTotal.balance);
+  assert.equal(memTotal.net - memTotal.transferred, memTotal.remaining);
+  assert.equal(memTotal.transferred, 50000);
   const out = buildReport('outstanding', state, settings, { propertyId: 'all' }, today);
   const ledgerA = propertyLedger(a, pays, today);
   const ledgerB = propertyLedger(b, pays, today);
   assert.equal(out.sections[0].total.outstanding, ledgerA.totals.outstanding + ledgerB.totals.outstanding);
 });
 
-/* ---------------- shareable distribution statements ---------------- */
+/* ---------------- rental-month settlement & adjustments ---------------- */
+import {
+  monthSettlement, familyBalances, memberMonthRows, settlementMonths, allocateTransfer, validateAdjustment, monthCollections,
+} from '../js/core/settlement.js';
 import { buildDistributionStatement, statementText, statementToReport } from '../js/core/distribution.js';
 
-test('distribution statements: payment, month (per property), year, range, property filter; privacy', () => {
+function settlementFixture() {
   const today = '2026-12-11';
   const a = makeProperty({ name: 'Maadi Flat 3', trackingStart: '2026-11', tenantName: 'Ahmed', tenantPhone: '01012345678', notes: 'secret note' });
-  const b = makeProperty({ name: 'Downtown Shop', trackingStart: '2026-12', ownership: { familyBp: 5000, scheme: 'default' } });
+  const b = makeProperty({ name: 'Downtown Shop', trackingStart: '2026-12', ownership: { familyBp: 5000, scheme: 'default' }, rentHistory: [{ id: 'b', amount: 600000, effectiveFrom: '2026-12', kind: 'initial', createdAt: 'x' }] });
   const pays = [];
-  pays.push(makePayment(a, pays, 2000000, ['2026-11', '2026-12'], '2026-12-02', today, { reference: 'CIB-123', note: 'private' }));
-  pays.push(makePayment(b, pays, 1500000, ['2026-12'], '2026-12-05', today));
-  pays.push(makePayment(a, pays, 1000000, ['2027-01'], '2026-11-30', today));
-  const state = { properties: [a, b], payments: pays, transfers: [] };
+  pays.push(makePayment(a, pays, 1000000, ['2026-11'], '2026-12-03', today, { reference: 'CIB-123', note: 'private' })); // November rent received in December
+  pays.push(makePayment(a, pays, 1000000, ['2026-12'], '2026-12-05', today));
+  pays.push(makePayment(b, pays, 600000, ['2026-12'], '2026-12-06', today));
+  const adjustments = [
+    { id: 'a1', month: '2026-11', type: 'debt', fromMemberId: 'brother', toMemberId: 'sister1', amount: 200000, reason: 'Loan repayment', notes: 'family loan from March', date: '2026-12-07', status: 'active' },
+    { id: 'a2', month: '2026-12', type: 'credit', toMemberId: 'sister2', amount: 50000, reason: 'Birthday gift', date: '2026-12-07', status: 'active' },
+    { id: 'a3', month: '2026-12', type: 'deduction', fromMemberId: 'brother', amount: 30000, reason: 'Phone bill', date: '2026-12-07', status: 'active' },
+    { id: 'a4', month: '2026-12', type: 'deduction', fromMemberId: 'brother', amount: 99999, reason: 'Deleted one', date: '2026-12-07', status: 'deleted' },
+  ];
+  const transfers = [
+    { id: 't1', memberId: 'sister1', month: '2026-11', amount: 300000, date: '2026-12-08', status: 'active' }, // paid in December for November
+    { id: 't2', memberId: 'brother', month: '2026-11', amount: 133333, date: '2026-12-08', status: 'active' },
+  ];
+  return { today, a, b, state: { properties: [a, b], payments: pays, transfers, adjustments, months: [] } };
+}
 
-  const one = buildDistributionStatement(state, settings, { type: 'payment', paymentId: pays[0].id }, today);
-  assert.equal(one.lines.length, 1);
-  assert.equal(one.lines[0].rentFor, 'Nov – Dec 2026');
-  assert.equal(one.total, 2000000);
-  assert.deepEqual(one.members.map((m) => m.amount), [666667, 666667, 333333, 333333]);
-  assert.equal(one.members.reduce((s, m) => s + m.amount, 0) + one.others, 2000000);
-  assert.ok(one.reconciles);
-  assert.equal(one.members[0].name, 'Batal');
-  assert.equal(one.members[2].percent, '16.67%');
+test('monthly settlement: rental month independent of receipt/transfer dates, adjustments, net, remaining, reconciliation', () => {
+  const { today, state } = settlementFixture();
+  const nov = monthSettlement(state, settings, '2026-11');
+  assert.equal(nov.collected, 1000000, 'November rent stays in November even though received in December');
+  assert.equal(nov.expected, 1000000);
+  const row = (s, id) => s.rows.find((r) => r.id === id);
+  assert.deepEqual(['me', 'brother', 'sister1', 'sister2'].map((id) => row(nov, id).original), [333333, 333333, 166667, 166667]);
+  assert.equal(row(nov, 'brother').deductions, 200000);
+  assert.equal(row(nov, 'brother').net, 133333);
+  assert.equal(row(nov, 'brother').remaining, 0);
+  assert.equal(row(nov, 'brother').status, 'settled');
+  assert.equal(row(nov, 'sister1').credits, 200000);
+  assert.equal(row(nov, 'sister1').net, 366667);
+  assert.equal(row(nov, 'sister1').transferred, 300000);
+  assert.equal(row(nov, 'sister1').remaining, 66667);
+  assert.equal(row(nov, 'sister1').status, 'partial');
+  assert.equal(row(nov, 'sister2').status, 'unpaid');
+  assert.ok(nov.reconciles.shares && nov.reconciles.net);
+  assert.equal(nov.totals.internal, 200000);
+  assert.equal(nov.status, 'open');
+  assert.equal(nov.allSettled, false);
 
-  const month = buildDistributionStatement(state, settings, { type: 'month', month: '2026-12' }, today);
-  assert.equal(month.lineMode, 'property');
-  assert.equal(month.lines.length, 2);
-  assert.equal(month.total, 3500000);
-  assert.equal(month.others, 750000);
-  assert.equal(month.distributed, 3500000);
-  assert.ok(month.notes.some((n) => n.includes('co-owners')));
+  const dec = monthSettlement(state, settings, '2026-12');
+  assert.equal(dec.collected, 1600000);
+  assert.equal(dec.others.original, 300000);
+  assert.equal(row(dec, 'brother').original, 433333);
+  assert.equal(row(dec, 'brother').net, 403333, 'external deduction; deleted adjustment ignored');
+  assert.equal(row(dec, 'sister2').net, 216667 + 50000);
+  assert.equal(dec.totals.externalCredits, 50000);
+  assert.equal(dec.totals.externalDeductions, 30000);
+  assert.equal(dec.totals.net, dec.totals.original + 50000 - 30000);
+  assert.ok(dec.reconciles.shares && dec.reconciles.net);
+  assert.equal(dec.transfers.length, 0, 'December transfers recorded for November stay with November');
 
-  const year = buildDistributionStatement(state, settings, { type: 'year', year: 2026 }, today);
-  assert.equal(year.total, 4500000);
-  assert.equal(year.lines.find((l) => l.property === 'Maadi Flat 3').received, '2 payments');
-  const range = buildDistributionStatement(state, settings, { type: 'range', from: '2026-12-01', to: '2026-12-03' }, today);
-  assert.equal(range.total, 2000000);
-  const filtered = buildDistributionStatement(state, settings, { type: 'month', month: '2026-12', propertyIds: [b.id] }, today);
-  assert.equal(filtered.total, 1500000);
-  assert.deepEqual(filtered.propertyScope, ['Downtown Shop']);
+  const fam = familyBalances(state, settings, today);
+  assert.deepEqual(fam.byMember.sister1.monthsDue.map((x) => x.month), ['2026-11', '2026-12']);
+  assert.equal(fam.byMember.sister1.remaining, 66667 + 216667);
+  assert.equal(fam.payable, [nov, dec].reduce((t, s0) => t + s0.totals.remaining, 0));
+  const rows = memberMonthRows(state, settings, 'sister1', today);
+  assert.deepEqual(rows.map((r) => r.month), ['2026-12', '2026-11']);
+  assert.deepEqual(settlementMonths(state, today).slice(0, 2), ['2026-12', '2026-11']);
+});
 
-  const text = statementText(month);
-  for (const secret of ['Ahmed', '01012345678', 'secret note', 'CIB-123', 'private']) assert.ok(!text.includes(secret), `text must not include ${secret}`);
+test('carry forward keeps the original month reference; closing a month; transfer allocation; validation', () => {
+  const { today, state } = settlementFixture();
+  state.adjustments.push(
+    { id: 'c1', month: '2026-11', type: 'carry_out', fromMemberId: 'sister2', amount: 166667, reason: 'Carried forward to Dec 2026', linkId: 'L', date: today, status: 'active' },
+    { id: 'c2', month: '2026-12', type: 'carry_in', toMemberId: 'sister2', amount: 166667, reason: 'Brought forward from Nov 2026', linkId: 'L', date: today, status: 'active' },
+  );
+  state.transfers.push({ id: 't3', memberId: 'sister1', month: '2026-11', amount: 66667, date: today, status: 'active' });
+  state.transfers.push({ id: 't4', memberId: 'others', month: '2026-11', amount: 0 + 1, date: today, status: 'reversed' });
+  const nov = monthSettlement(state, settings, '2026-11');
+  assert.equal(nov.rows.find((r) => r.id === 'sister2').remaining, 0);
+  assert.ok(nov.allSettled);
+  assert.equal(nov.status, 'settled');
+  assert.ok(nov.canClose);
+  assert.ok(nov.reconciles.net, 'carry-out reconciles');
+  const dec = monthSettlement(state, settings, '2026-12');
+  assert.equal(dec.rows.find((r) => r.id === 'sister2').net, 216667 + 50000 + 166667);
+  assert.ok(dec.reconciles.net, 'carry-in reconciles');
+  state.months.push({ month: '2026-11', status: 'closed', closedAt: today });
+  assert.equal(monthSettlement(state, settings, '2026-11').status, 'closed');
+  assert.equal(monthSettlement(state, settings, '2026-11').canClose, false);
+
+  assert.deepEqual(allocateTransfer(500000, [{ month: '2026-11', amount: 66667 }, { month: '2026-12', amount: 216667 }], ['2026-12', '2026-11']), [
+    { month: '2026-11', amount: 66667 }, { month: '2026-12', amount: 433333 },
+  ]);
+  assert.deepEqual(validateAdjustment({ type: 'debt', month: '2026-11', amount: 100, fromMemberId: 'brother', toMemberId: 'brother', reason: 'x' }, members), ['Choose two different members.']);
+  assert.ok(validateAdjustment({ type: 'credit', month: '2026-11', amount: 100, fromMemberId: 'brother', toMemberId: 'sister1', reason: 'x' }, members).length > 0);
+  assert.deepEqual(validateAdjustment({ type: 'expense', month: '2026-11', amount: 100, fromMemberId: 'sister1', reason: 'Doctor bill' }, members), []);
+  assert.ok(validateAdjustment({ type: 'deduction', month: '2026-11', amount: 100, fromMemberId: 'sister1', reason: '' }, members).includes('Enter a reason or description.'));
+});
+
+test('distribution statements: rental month with settlement, payment, consolidated range, property filter, privacy toggles', () => {
+  const { today, a, b, state } = settlementFixture();
+  const nov = buildDistributionStatement(state, settings, { type: 'month', month: '2026-11' }, today);
+  assert.equal(nov.periodLabel, 'Rent for November 2026');
+  assert.equal(nov.total, 1000000);
+  assert.equal(nov.lines[0].received, '3 Dec 2026', 'receipt date shown, month stays November');
+  assert.ok(nov.showSettlement);
+  const omar = nov.members.find((m) => m.id === 'brother');
+  assert.deepEqual([omar.original, omar.deductions, omar.net, omar.transferred, omar.remaining], [333333, 200000, 133333, 133333, 0]);
+  assert.equal(nov.adjustments[0].reason, 'Loan repayment');
+  assert.equal(nov.adjustments[0].notes, '', 'private notes hidden by default');
+  let text = statementText(nov);
+  for (const secret of ['Ahmed', '01012345678', 'secret note', 'CIB-123', 'private', 'family loan from March']) assert.ok(!text.includes(secret), `no ${secret}`);
   for (const name of ['Batal', 'Omar', 'Mona', 'Sara']) assert.ok(text.includes(name));
-  assert.match(text, /\*Total distributed: EGP 35,000\* ✅/);
-  const rep = statementToReport(month);
-  assert.equal(rep.sections[1].total.amount, 3500000);
+  assert.match(text, /1\) Ownership shares \(original\)/);
+  assert.match(text, /2\) Settlement/);
+  assert.match(text, /Debt settlement: Omar → Mona · EGP 2,000 — Loan repayment/);
+  const withNotes = buildDistributionStatement(state, settings, { type: 'month', month: '2026-11', includeNotes: true }, today);
+  assert.match(statementText(withNotes), /family loan from March/);
+  const noDesc = buildDistributionStatement(state, settings, { type: 'month', month: '2026-11', includeAdjustments: false }, today);
+  assert.equal(noDesc.adjustments.length, 0);
+  assert.ok(!statementText(noDesc).includes('Loan repayment'));
+  assert.equal(noDesc.members.find((m) => m.id === 'brother').deductions, 200000, 'amounts still shown without descriptions');
+
+  const dec = buildDistributionStatement(state, settings, { type: 'month', month: '2026-12' }, today);
+  assert.equal(dec.total, 1600000);
+  assert.equal(dec.lines.length, 2);
+  assert.ok(dec.reconciles);
+  const rep = statementToReport(dec);
+  assert.equal(rep.sections[2].title, '2. Settlement after adjustments');
   assert.ok(!JSON.stringify(rep).includes('01012345678'));
+
+  const one = buildDistributionStatement(state, settings, { type: 'payment', paymentId: state.payments[0].id }, today);
+  assert.equal(one.kind, 'payment');
+  assert.equal(one.showSettlement, false);
+  assert.match(one.periodLabel, /rent for Nov 2026/);
+  assert.equal(one.totals.original, 1000000);
+
+  const range = buildDistributionStatement(state, settings, { type: 'range', fromMonth: '2026-11', toMonth: '2026-12' }, today);
+  assert.equal(range.kind, 'range');
+  assert.equal(range.lines.length, 2);
+  assert.equal(range.total, 2600000);
+  assert.ok(range.reconciles);
+  const filtered = buildDistributionStatement(state, settings, { type: 'month', month: '2026-12', propertyIds: [b.id] }, today);
+  assert.equal(filtered.total, 600000);
+  assert.equal(filtered.showSettlement, false);
+  assert.deepEqual(filtered.propertyScope, ['Downtown Shop']);
   const empty = buildDistributionStatement(state, settings, { type: 'month', month: '2025-01' }, today);
   assert.equal(empty.total, 0);
-  assert.match(statementText(empty), /No rent was received/);
+  assert.match(statementText(empty), /No rent was collected/);
+  assert.equal(monthCollections(state, settings, '2026-12', { propertyIds: [a.id] }).collected, 1000000);
 });
 
 /* ---------------- quarterly / non-monthly payment schedules ---------------- */
@@ -530,7 +633,7 @@ import {
 } from '../js/core/rent.js';
 import { propertySnapshot } from '../js/core/ledger.js';
 
-test('quarterly tenant: exact monthly split, shared due date, full-quarter default, metrics by due month', () => {
+test('quarterly tenant: exact monthly split, shared due date, full-quarter default, metrics by rental month', () => {
   const today = '2026-12-11';
   const q = makeProperty({
     name: 'Quarterly Villa', frequency: 3, periodStart: '2026-12', dueTiming: 'start', trackingStart: '2026-12', dueDay: 1,
@@ -562,9 +665,10 @@ test('quarterly tenant: exact monthly split, shared due date, full-quarter defau
   assert.equal(snap.status, 'unpaid');
 
   const state0 = { properties: [q], payments: [], transfers: [] };
-  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2026-12' }, today).expected, 3000000);
-  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-01' }, today).expected, 0);
-  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-03' }, today).expected, 3000000);
+  // Each rental month keeps its own third of the quarter (never grouped by due or receipt date)
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2026-12' }, today).expected, 1000000);
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-01' }, today).expected, 1000000);
+  assert.equal(computePeriodMetrics(state0, { type: 'month', month: '2027-03' }, today).expected, 1000000);
 
   const pay = makePayment(q, [], 3000000, sel, today, today);
   assert.equal(paymentLateness(pay, q, 0), 10);
@@ -574,8 +678,10 @@ test('quarterly tenant: exact monthly split, shared due date, full-quarter defau
   assert.equal(snap.status, 'paid', 'still shows paid in the middle of the quarter');
   assert.equal(propertyLedger(q, [pay], '2027-01-20').totals.overdue, 0, 'no false overdue months');
   const year = computePeriodMetrics({ properties: [q], payments: [pay], transfers: [] }, { type: 'year', year: 2026 }, today);
-  assert.equal(year.expected, 3000000);
-  assert.equal(year.collected, 3000000);
+  assert.equal(year.expected, 1000000, 'only December rent belongs to 2026');
+  assert.equal(year.collected, 1000000);
+  const jan = computePeriodMetrics({ properties: [q], payments: [pay], transfers: [] }, { type: 'month', month: '2027-01' }, '2027-01-20');
+  assert.equal(jan.collected, 1000000, 'January rent paid in December stays in January');
 
   // Increase applies per payment, from the first period due on/after the increase date
   const inc = upcomingIncrease(q, today);
@@ -592,7 +698,7 @@ test('quarterly tenant: exact monthly split, shared due date, full-quarter defau
   const endQ = { ...q, dueTiming: 'end' };
   assert.equal(chargeDueDate(endQ, '2026-12'), '2027-02-01');
   assert.equal(propertyLedger(endQ, [], today).totals.outstanding, 0);
-  assert.equal(computePeriodMetrics({ properties: [endQ], payments: [], transfers: [] }, { type: 'month', month: '2027-02' }, today).expected, 3000000);
+  assert.equal(propertyLedger(endQ, [], '2027-02-10').totals.overdue, 3000000, 'whole quarter overdue after its due date');
 
   // One reminder for the next quarterly payment, calendar repeats every 3 months
   const rem = computeReminders({ properties: [q], payments: [pay], transfers: [] }, '2027-02-27', settings);
@@ -607,6 +713,18 @@ test('quarterly tenant: exact monthly split, shared due date, full-quarter defau
 
   // Monthly report shows the whole quarter in its due month
   const rep = buildReport('monthly', { properties: [q], payments: [pay], transfers: [] }, settings, { month: '2026-12', propertyId: 'all' }, today);
-  assert.equal(rep.sections[0].rows[0].expected, 3000000);
+  assert.equal(rep.sections[0].rows[0].expected, 1000000);
+  assert.equal(rep.sections[0].rows[0].collected, 1000000);
   assert.equal(rep.sections[0].rows[0].status, 'Paid');
+});
+
+test('rent received in advance is held for its future month, not counted as payable now', () => {
+  const { today, a, state } = settlementFixture();
+  state.payments.push(makePayment(a, state.payments, 1000000, ['2027-01'], '2026-12-09', today));
+  const fam = familyBalances(state, settings, today);
+  assert.ok(!fam.byMember.sister1.monthsDue.some((x) => x.month === '2027-01'));
+  assert.equal(fam.byMember.sister1.heldAhead, 166667);
+  assert.equal(fam.heldAhead, 333333 + 166667 + 166667);
+  assert.equal(monthSettlement(state, settings, '2027-01', today).status, 'ahead');
+  assert.equal(monthSettlement(state, settings, '2027-01', '2027-01-05').status, 'open', 'becomes payable when the month arrives');
 });
