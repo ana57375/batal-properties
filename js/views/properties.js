@@ -1,85 +1,155 @@
-// Properties list.
-import { esc, moneySmall } from '../ui/dom.js';
+// Properties: name, tenant, rent and how often it is paid.
+import * as store from '../data/store.js';
+import {
+  SCHEDULES, rentFor, scheduleOf, isActive,
+} from '../core/calc.js';
+import { formatMonth, monthOf, todayISO } from '../core/dates.js';
+import { parseMoney } from '../core/money.js';
+import {
+  esc, amount, openSheet, toast, confirmDialog, liveAmount, amountInput, busy,
+} from '../ui/ui.js';
 import { icon } from '../ui/icons.js';
-import { formatDate } from '../core/dates.js';
-import { propertySnapshot } from '../core/ledger.js';
-import {
-  currentRent, upcomingIncrease, typeLabel, shortRentLabel, frequencyOf, frequencyLabel,
-} from '../core/rent.js';
-import {
-  page, statusPill, emptyState, propAvatar, rerenderView,
-} from './components.js';
 
-const ui = { filter: 'active', query: '' };
-
-export function propertyCard(p, state, settings, today) {
-  const snap = propertySnapshot(p, state.payments, today, { graceDays: settings.reminders?.graceDays || 0 });
-  const inc = upcomingIncrease(p, today);
-  const status = p.archived ? '<span class="pill neutral">Archived</span>' : statusPill(snap.status, snap.overdue > 0);
-  return `
-    <button class="prop-card" data-href="property/${esc(p.id)}">
-      <div class="prop-top">
-        ${propAvatar(p.type)}
-        <div class="row-main">
-          <div class="prop-name">${esc(p.name)}</div>
-          <div class="prop-tenant">${esc(p.tenantName || 'No tenant name')} · ${esc(typeLabel(p.type))}${frequencyOf(p) > 1 ? ` · ${esc(frequencyLabel(p))}` : ''}</div>
-        </div>
-        ${status}
-      </div>
-      <div class="prop-grid">
-        <div><div class="k">${esc(shortRentLabel(p))}</div><div class="v">${moneySmall(currentRent(p, today))}</div></div>
-        <div><div class="k">Outstanding</div><div class="v ${snap.outstanding ? (snap.overdue ? 'red' : '') : 'green'}">${snap.outstanding ? moneySmall(snap.outstanding) : (snap.credit ? `${moneySmall(snap.credit)} ahead` : 'None')}</div></div>
-        <div><div class="k">Next increase</div><div class="v">${inc ? (inc.pending ? '<span style="color:var(--orange)">Confirm</span>' : esc(formatDate(inc.date))) : '—'}</div></div>
-      </div>
+export function render() {
+  const state = store.getState();
+  const now = monthOf(todayISO());
+  const active = state.properties.filter((p) => !p.endMonth || p.endMonth >= now);
+  const stopped = state.properties.filter((p) => p.endMonth && p.endMonth < now);
+  const row = (p) => {
+    const rent = rentFor(p, now < p.startMonth ? p.startMonth : now);
+    let sub = p.tenant || '';
+    if (p.endMonth && p.endMonth < now) sub = `Stopped after ${formatMonth(p.endMonth, 'long')}`;
+    else if (p.startMonth > now) sub = [p.tenant, `Starts ${formatMonth(p.startMonth, 'long')}`].filter(Boolean).join(', ');
+    return `<button class="row" data-act="edit" data-id="${esc(p.id)}">
+      <div class="row-main"><div class="row-title">${esc(p.name)}</div>${sub ? `<div class="row-sub">${esc(sub)}</div>` : ''}</div>
+      <div class="row-end"><div class="row-amount">${esc(amount(rent))}</div><div class="row-sub" style="margin:0">${esc(scheduleOf(p).per)}</div></div>
     </button>`;
+  };
+  return `
+    <header class="page-head"><h1>Properties</h1>${state.properties.length ? `<button class="btn small soft" data-act="add">${icon('plus')}Add</button>` : ''}</header>
+    ${state.properties.length ? '' : `
+      <div class="empty">
+        <h3>No properties yet</h3>
+        <p>Add each property with its tenant and rent.</p>
+        <button class="btn primary" data-act="add">${icon('plus')}Add property</button>
+      </div>`}
+    ${active.length ? `<div class="list">${active.map(row).join('')}</div>` : ''}
+    ${stopped.length ? `<div class="section-head"><h2>Stopped</h2></div><div class="list">${stopped.map(row).join('')}</div>` : ''}`;
 }
 
-function render(params, { state, settings, today }) {
-  const active = state.properties.filter((p) => !p.archived);
-  const archived = state.properties.filter((p) => p.archived);
-  const right = `<button class="nav-btn round" data-action="add-property" aria-label="Add property">${icon('plus')}</button>`;
-  if (state.properties.length === 0) {
-    return page({
-      title: 'Properties',
-      right,
-      body: `<div class="card mt8">${emptyState({
-        title: 'No properties yet',
-        text: 'Add an apartment, shop or office with its tenant, monthly rent, due day and annual increase terms.',
-        button: `<button class="btn inline" data-action="add-property">${icon('plus')} Add property</button>`,
-      })}</div>`,
-    });
-  }
-  let list = ui.filter === 'archived' ? archived : active;
-  const q = ui.query.trim().toLowerCase();
-  if (q) list = list.filter((p) => [p.name, p.tenantName, p.address].some((x) => (x || '').toLowerCase().includes(q)));
-  const body = `
-    <div class="filter-chips">
-      <button class="fchip ${ui.filter === 'active' ? 'on' : ''}" data-filter="active">Active · ${active.length}</button>
-      <button class="fchip ${ui.filter === 'archived' ? 'on' : ''}" data-filter="archived">Archived · ${archived.length}</button>
-    </div>
-    ${state.properties.length > 5 ? `<div class="form-group" style="margin-bottom:12px"><div class="field">${icon('search')}<input type="search" placeholder="Search name or tenant" value="${esc(ui.query)}" data-search style="text-align:left" /></div></div>` : ''}
-    ${list.length ? list.map((p) => propertyCard(p, state, settings, today)).join('') : `<p class="center muted mt24">${ui.filter === 'archived' ? 'No archived properties.' : 'No matching properties.'}</p>`}
-    ${ui.filter === 'archived' && list.length ? '<p class="section-foot">Archived properties keep their full payment history and still count in historical reports.</p>' : ''}`;
-  return page({ title: 'Properties', right, body });
-}
+export const actions = {
+  add: () => openPropertyForm(null),
+  edit: (el) => openPropertyForm(el.dataset.id),
+};
 
-function mount(root, params, c) {
-  root.querySelectorAll('[data-filter]').forEach((b) => b.addEventListener('click', () => {
-    ui.filter = b.dataset.filter;
-    rerenderView(root, view, params, c);
-  }));
-  const search = root.querySelector('[data-search]');
-  if (search) {
-    search.addEventListener('input', () => {
-      ui.query = search.value;
-      const pos = search.selectionStart;
-      rerenderView(root, view, params, c);
-      const s2 = root.querySelector('[data-search]');
-      s2.focus();
-      s2.setSelectionRange(pos, pos);
-    });
-  }
-}
+/** Add or edit a property. opts.month: the month being viewed (default first rent month for new properties). */
+export function openPropertyForm(id, opts = {}) {
+  const state = store.getState();
+  const p = id ? state.properties.find((x) => x.id === id) : null;
+  const now = monthOf(todayISO());
+  const start = p ? p.startMonth : (opts.month || now);
+  const currentRent = p ? rentFor(p, now < p.startMonth ? p.startMonth : now) : null;
+  const stopped = p?.endMonth && p.endMonth < now;
+  const paymentCount = p ? state.payments.filter((x) => x.propertyId === p.id).length : 0;
 
-const view = { render, mount };
-export default view;
+  openSheet({
+    title: p ? p.name : 'New property',
+    body: `
+      <label class="field"><span>Name</span>
+        <input class="input" data-name value="${esc(p?.name || '')}" placeholder="For example, Ahmed Shop" autocomplete="off" />
+      </label>
+      <label class="field"><span>Tenant (optional)</span>
+        <input class="input" data-tenant value="${esc(p?.tenant || '')}" placeholder="Tenant's name" autocomplete="off" />
+      </label>
+      <label class="field"><span>Rent</span>
+        <div class="money-field"><span class="cur">EGP</span><input class="input" data-rent inputmode="decimal" autocomplete="off" placeholder="0" value="${esc(amountInput(currentRent))}" /></div>
+      </label>
+      <label class="field" data-from-field hidden><span>New rent starts</span>
+        <input class="input" type="month" data-from value="${now}" />
+        <span class="hint">Earlier months keep the old rent.</span>
+      </label>
+      <label class="field"><span>Paid</span>
+        <select class="input" data-every>${SCHEDULES.map((s) => `<option value="${s.months}" ${(p?.every || 1) === s.months ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select>
+      </label>
+      <label class="field"><span data-start-label>First rent month</span>
+        <input class="input" type="month" data-start value="${esc(start)}" />
+        <span class="hint" data-start-hint></span>
+      </label>
+      <div class="stack" style="margin-top:22px">
+        <button class="btn primary block" data-save>${p ? 'Save changes' : 'Add property'}</button>
+        ${p ? `<button class="btn quiet block" data-stop>${stopped ? 'Track again' : 'Stop tracking'}</button>
+        <button class="btn danger block" data-delete>Delete property</button>` : ''}
+      </div>`,
+    onMount(api) {
+      const rentInput = api.q('[data-rent]');
+      const every = api.q('[data-every]');
+      liveAmount(rentInput);
+      const sync = () => {
+        const n = Number(every.value);
+        const sched = SCHEDULES.find((s) => s.months === n);
+        api.q('[data-start-label]').textContent = n === 1 ? 'First rent month' : 'First payment month';
+        api.q('[data-start-hint]').textContent = n === 1 ? 'The property shows from this month.' : `Rent is due this month, then ${sched.per}.`;
+        if (p) {
+          const v = parseMoney(rentInput.value);
+          api.q('[data-from-field]').hidden = !(Number.isInteger(v) && v !== currentRent);
+        }
+      };
+      sync();
+      every.addEventListener('change', sync);
+      rentInput.addEventListener('input', sync);
+      if (!p) setTimeout(() => api.q('[data-name]').focus(), 80);
+
+      api.q('[data-save]').addEventListener('click', async (e) => {
+        busy(e.currentTarget, true);
+        try {
+          await store.saveProperty({
+            id: p?.id,
+            name: api.q('[data-name]').value,
+            tenant: api.q('[data-tenant]').value,
+            rent: rentInput.value,
+            every: Number(every.value),
+            startMonth: api.q('[data-start]').value,
+            rentFrom: api.q('[data-from]').value,
+          });
+          api.close();
+          toast(p ? 'Property saved' : 'Property added');
+        } catch (err) {
+          busy(e.currentTarget, false);
+          toast(err.message, { error: true });
+        }
+      });
+
+      api.q('[data-stop]')?.addEventListener('click', async () => {
+        if (stopped) {
+          await store.resumeProperty(p.id);
+          api.close();
+          toast(`${p.name} is tracked again`);
+          return;
+        }
+        const ok = await confirmDialog({
+          title: `Stop tracking ${p.name}?`,
+          message: 'It will no longer appear in new months. Its past payments stay.',
+          confirmText: 'Stop tracking',
+        });
+        if (!ok) return;
+        const hasThisMonth = state.payments.some((x) => x.propertyId === p.id && x.month === now);
+        await store.stopProperty(p.id, hasThisMonth || !isActive(p, now) ? now : undefined);
+        api.close();
+        toast(`Stopped tracking ${p.name}`);
+      });
+
+      api.q('[data-delete]')?.addEventListener('click', async () => {
+        const ok = await confirmDialog({
+          title: `Delete ${p.name}?`,
+          message: paymentCount ? `This also deletes its ${paymentCount} ${paymentCount === 1 ? 'payment' : 'payments'}. To keep them, choose Stop tracking instead.` : 'This cannot be undone.',
+          confirmText: 'Delete',
+          destructive: true,
+        });
+        if (!ok) return;
+        await store.deleteProperty(p.id);
+        api.close();
+        toast('Property deleted');
+      });
+    },
+  });
+}

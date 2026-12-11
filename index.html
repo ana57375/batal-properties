@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -7,8 +7,9 @@
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex, nofollow" />
   <meta name="color-scheme" content="light dark" />
-  <meta name="theme-color" content="#f2f2f7" />
-  <meta name="description" content="Private rental income and family distribution manager." />
+  <meta name="theme-color" content="#f3f5f4" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0e1412" media="(prefers-color-scheme: dark)" />
+  <meta name="description" content="Private monthly rent tracking and family shares." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -36,12 +37,11 @@
   <link rel="apple-touch-startup-image" href="splash/launch-750x1334.png" media="(device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
   <link rel="apple-touch-startup-image" href="splash/launch-1242x2208.png" media="(device-width: 414px) and (device-height: 736px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
   <link rel="stylesheet" href="css/app.css" />
-  <script src="js/theme-boot.js"></script>
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
   <div id="app"><main id="view" aria-live="polite"></main></div>
-  <nav id="tabbar" class="tabbar" aria-label="Main navigation"></nav>
+  <nav id="tabbar" class="tabbar" aria-label="Main navigation" hidden></nav>
   <div id="toast-root" aria-live="polite"></div>
   <div id="lock-root"></div>
   <div class="privacy-cover" aria-hidden="true"></div>

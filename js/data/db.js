@@ -1,7 +1,7 @@
-// Minimal promise wrapper around IndexedDB.
-const DB_NAME = 'batal-properties';
-const DB_VERSION = 2;
-export const STORES = ['properties', 'payments', 'transfers', 'adjustments', 'months', 'log', 'settings', 'snapshots'];
+// Small promise wrapper around IndexedDB. Everything stays on this device.
+const DB_NAME = 'batal-properties-simple';
+const DB_VERSION = 1;
+export const STORES = ['properties', 'payments', 'adjustments', 'kv'];
 
 let dbPromise = null;
 
@@ -16,32 +16,24 @@ export function openDB() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     if (!('indexedDB' in globalThis)) {
-      reject(new Error('This browser does not support local storage (IndexedDB).'));
+      reject(new Error('This browser cannot store data on the device.'));
       return;
     }
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains('properties')) db.createObjectStore('properties', { keyPath: 'id' });
-      if (!db.objectStoreNames.contains('payments')) {
-        const s = db.createObjectStore('payments', { keyPath: 'id' });
-        s.createIndex('propertyId', 'propertyId', { unique: false });
+      for (const name of ['properties', 'payments', 'adjustments']) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
       }
-      if (!db.objectStoreNames.contains('transfers')) db.createObjectStore('transfers', { keyPath: 'id' });
-      if (!db.objectStoreNames.contains('log')) db.createObjectStore('log', { keyPath: 'id' });
-      if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings', { keyPath: 'key' });
-      if (!db.objectStoreNames.contains('snapshots')) db.createObjectStore('snapshots', { keyPath: 'id' });
-      // v2: month-by-month settlement
-      if (!db.objectStoreNames.contains('adjustments')) db.createObjectStore('adjustments', { keyPath: 'id' });
-      if (!db.objectStoreNames.contains('months')) db.createObjectStore('months', { keyPath: 'month' });
+      if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'key' });
     };
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => db.close();
       resolve(db);
     };
-    req.onerror = () => reject(req.error || new Error('Could not open the local database.'));
-    req.onblocked = () => reject(new Error('The database is open in another tab. Close other tabs and try again.'));
+    req.onerror = () => reject(req.error || new Error('Could not open the data on this device.'));
+    req.onblocked = () => reject(new Error('The app is open in another tab. Close it and try again.'));
   });
   return dbPromise;
 }
@@ -51,36 +43,73 @@ export async function getAll(store) {
   return promisify(db.transaction(store, 'readonly').objectStore(store).getAll());
 }
 
-export async function get(store, key) {
-  const db = await openDB();
-  return promisify(db.transaction(store, 'readonly').objectStore(store).get(key));
-}
-
-/**
- * Run several writes atomically. `ops` is a list of
- * { store, type: 'put'|'delete'|'clear', value?, key? }.
- * Resolves only once the transaction has committed.
- */
+/** Atomic writes. ops: [{ store, type: 'put' | 'delete' | 'clear', value?, key? }] */
 export async function write(ops) {
+  if (!ops.length) return;
   const db = await openDB();
-  const stores = [...new Set(ops.map((o) => o.store))];
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Saving failed.'));
-    tx.onabort = () => reject(tx.error || new Error('Saving was aborted (storage may be full).'));
+  const names = [...new Set(ops.map((o) => o.store))];
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(names, 'readwrite');
     for (const op of ops) {
       const s = tx.objectStore(op.store);
       if (op.type === 'put') s.put(op.value);
       else if (op.type === 'delete') s.delete(op.key);
       else if (op.type === 'clear') s.clear();
     }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Could not save.'));
+    tx.onabort = () => reject(tx.error || new Error('Saving was cancelled.'));
   });
 }
 
-export async function deleteDatabase() {
-  const db = await openDB();
-  db.close();
-  dbPromise = null;
-  await promisify(indexedDB.deleteDatabase(DB_NAME));
+/**
+ * Read everything saved by the earlier version of the app (database "batal-properties"),
+ * without creating or changing it. Returns null when there is none.
+ */
+export function readLegacyDatabase() {
+  return new Promise((resolve) => {
+    if (!('indexedDB' in globalThis)) {
+      resolve(null);
+      return;
+    }
+    let req;
+    try {
+      req = indexedDB.open('batal-properties');
+    } catch {
+      resolve(null);
+      return;
+    }
+    req.onupgradeneeded = (e) => {
+      // The old database does not exist: cancel so nothing is created.
+      if (e.oldVersion === 0) req.transaction.abort();
+    };
+    req.onerror = (e) => {
+      e.preventDefault?.();
+      resolve(null);
+    };
+    req.onblocked = () => resolve(null);
+    req.onsuccess = async () => {
+      const db = req.result;
+      try {
+        const names = ['settings', 'properties', 'payments', 'transfers', 'adjustments'].filter((n) => db.objectStoreNames.contains(n));
+        if (!names.includes('settings') || !names.includes('properties')) {
+          resolve(null);
+          return;
+        }
+        const tx = db.transaction(names, 'readonly');
+        const out = {};
+        await Promise.all(names.map(async (n) => {
+          out[n] = await promisify(tx.objectStore(n).getAll());
+        }));
+        const settings = Object.fromEntries((out.settings || []).map((r) => [r.key, r.value]));
+        resolve({
+          settings, properties: out.properties || [], payments: out.payments || [], transfers: out.transfers || [], adjustments: out.adjustments || [],
+        });
+      } catch {
+        resolve(null);
+      } finally {
+        db.close();
+      }
+    };
+  });
 }
