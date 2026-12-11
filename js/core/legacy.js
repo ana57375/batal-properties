@@ -6,6 +6,19 @@ import {
 } from './dates.js';
 import { DEFAULT_MEMBERS, paymentId } from './calc.js';
 
+/** Contract dates and the annual increase, in the same format the earlier version used. */
+export function legacyContract(p) {
+  const inc = p?.increase;
+  const increase = inc && (inc.type === 'percent' || inc.type === 'fixed') && Number.isInteger(inc.value) && inc.value > 0
+    ? { type: inc.type, value: inc.value, nextDate: isISODate(inc.nextDate) ? inc.nextDate : null }
+    : null;
+  return {
+    contractStart: isISODate(p?.contractStart) ? p.contractStart : null,
+    contractEnd: isISODate(p?.contractEnd) ? p.contractEnd : null,
+    increase,
+  };
+}
+
 export function convertLegacy(old, today) {
   const currentMonth = monthOf(today);
   const warnings = [];
@@ -51,6 +64,7 @@ export function convertLegacy(old, today) {
       startMonth: dueMonthOf(first),
       rents: rents.length ? rents : [{ from: dueMonthOf(first), amount: 0 }],
       endMonth: null,
+      ...legacyContract(p),
       createdAt: p.createdAt || new Date().toISOString(),
       updatedAt: p.updatedAt || p.createdAt || new Date().toISOString(),
     };

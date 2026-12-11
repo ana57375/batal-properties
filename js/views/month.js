@@ -1,7 +1,7 @@
 // The main screen: one rental month — tenants, what they paid, and each family member's amount.
 import * as store from '../data/store.js';
 import {
-  monthSummary, monthSpan, memberName, partsLabel, rentFor, paymentId, scheduleOf,
+  monthSummary, monthSpan, memberName, partsLabel, rentFor, paymentId, scheduleOf, propertyReminders,
 } from '../core/calc.js';
 import {
   formatMonth, formatDate, addMonths, monthOf, monthRange, todayISO, isMonthKey,
@@ -13,7 +13,7 @@ import {
 import { icon } from '../ui/icons.js';
 import { renderMonthImage, imageFileName } from '../ui/image.js';
 import { shareFile, downloadBlob } from '../ui/share.js';
-import { openPropertyForm } from './properties.js';
+import { openPropertyForm, openIncreaseSheet, reminderText } from './properties.js';
 
 const bigMoney = (p) => `<span class="cur">EGP</span>${esc(amount(p))}`;
 const initial = (name) => (String(name).trim()[0] || '?').toUpperCase();
@@ -35,6 +35,12 @@ export function render({ month }) {
       <button class="round-btn" data-act="go" data-month="${addMonths(month, 1)}" aria-label="Next month">${icon('right')}</button>
     </header>`;
 
+  const reminders = month === currentMonth() ? propertyReminders(state.properties, todayISO()) : [];
+  const reminderHtml = reminders.length ? `<div class="reminders">${reminders.map((r) => `
+    <button class="reminder" data-act="reminder" data-kind="${r.kind}" data-id="${esc(r.property.id)}">
+      <span><strong>${esc(r.property.name)}</strong><br>${esc(reminderText(r))}</span>${icon('right')}
+    </button>`).join('')}</div>` : '';
+
   const upgrade = note ? `
     <div class="notice calm" style="margin:0 0 22px">
       The app is now simpler. Your ${note.properties} ${note.properties === 1 ? 'property' : 'properties'} and their payments were carried over.
@@ -44,7 +50,7 @@ export function render({ month }) {
     </div>` : '';
 
   if (!state.properties.length) {
-    return `${head}${upgrade}
+    return `${head}${upgrade}${reminderHtml}
       <div class="empty">
         <h3>Add your first property</h3>
         <p>Add each property with its rent. Then record payments here, month by month.</p>
@@ -93,11 +99,20 @@ export function render({ month }) {
     </button>`;
   }).join('');
 
-  let diffNote = '';
-  if (s.difference < 0) diffNote = `<p class="notice">The family total is EGP ${esc(amount(-s.difference))} less than collected, because a deducted amount wasn't added to anyone.</p>`;
-  else if (s.difference > 0) diffNote = `<p class="notice">The family total is EGP ${esc(amount(s.difference))} more than collected, because of added amounts.</p>`;
+  const hasItems = s.incomeItems.length + s.expenseItems.length > 0;
+  const itemRows = [...s.incomeItems, ...s.expenseItems].map((i) => `
+    <button class="row" data-act="editItem" data-id="${esc(i.id)}">
+      <div class="row-main"><div class="row-title">${esc(i.description)}</div><div class="row-sub">${i.kind === 'income' ? 'Extra income' : 'Shared expense'}</div></div>
+      <div class="row-end"><div class="row-amount">${i.kind === 'income' ? '+' : '−'}${esc(amount(i.amount))}</div></div>
+    </button>`).join('');
 
-  return `${head}${upgrade}
+  let diffNote = '';
+  const base = hasItems ? 'the net distributable income' : 'the rent collected';
+  if (s.difference < 0) diffNote = `<p class="notice">The family total is EGP ${esc(amount(-s.difference))} less than ${base}. An amount was deducted from someone without being added to anyone else.</p>`;
+  else if (s.difference > 0) diffNote = `<p class="notice">The family total is EGP ${esc(amount(s.difference))} more than ${base}, because of amounts added to family members.</p>`;
+  const canShare = s.paidTenants.length > 0 || hasItems;
+
+  return `${head}${upgrade}${reminderHtml}
     <section class="collected">
       <div class="label">Collected</div>
       <div class="big">${bigMoney(s.collected)}</div>
@@ -108,13 +123,19 @@ export function render({ month }) {
     <div class="section-head"><h2>Tenants</h2></div>
     ${s.tenants.length ? `<div class="list">${tenantRows}</div>` : '<div class="empty" style="padding:22px"><p style="margin:0">No rent is due this month.</p></div>'}
     ${notDue}
+    ${hasItems ? `<div class="section-head"><h2>Extra income and expenses</h2></div><div class="list">${itemRows}</div>` : ''}
+    <div class="inline-actions">
+      <button class="btn small soft" data-act="addItem" data-kind="expense">${icon('plus')}Add expense</button>
+      <button class="btn small soft" data-act="addItem" data-kind="income">${icon('plus')}Add extra income</button>
+    </div>
 
     <div class="section-head"><h2>Family</h2></div>
+    ${hasItems ? `<p class="section-sub">Net distributable income <strong>EGP ${esc(amount(s.net))}</strong></p>` : ''}
     <div class="list">${familyRows}</div>
     ${diffNote}
 
-    <button class="btn primary block share-btn" data-act="share" ${s.collected ? '' : 'disabled'}>${icon('share')}Share on WhatsApp</button>
-    ${s.collected ? '' : '<p class="foot-note" style="text-align:center">Record a payment to share this month.</p>'}`;
+    <button class="btn primary block share-btn" data-act="share" ${canShare ? '' : 'disabled'}>${icon('share')}Share on WhatsApp</button>
+    ${canShare ? '' : '<p class="foot-note" style="text-align:center">Record a payment to share this month.</p>'}`;
 }
 
 export const actions = {
@@ -126,6 +147,15 @@ export const actions = {
   member: (el, ctx) => openMember(el.dataset.id, ctx.params.month),
   share: (el, ctx) => openShare(ctx.params.month),
   addProperty: (el, ctx) => openPropertyForm(null, { month: ctx.params.month }),
+  addItem: (el, ctx) => openItem(ctx.params.month, el.dataset.kind, null),
+  editItem: (el, ctx) => {
+    const item = store.getState().items.find((i) => i.id === el.dataset.id);
+    if (item) openItem(ctx.params.month, item.kind, item);
+  },
+  reminder: (el) => {
+    if (el.dataset.kind === 'increase') openIncreaseSheet(el.dataset.id);
+    else openPropertyForm(el.dataset.id, { openContract: true });
+  },
   dismissNote: () => store.dismissUpgradeNote(),
 };
 
@@ -248,7 +278,7 @@ function openMember(memberId, month) {
           <div class="big-figure">
             <div class="label">Amount for ${esc(formatMonth(month, 'long'))}</div>
             <div class="value">${bigMoney(f.final)}</div>
-            <div class="sub">Share of rent EGP ${esc(amount(f.share))}, ${esc(partsLabel(member, state.settings.members))}</div>
+            <div class="sub">Share EGP ${esc(amount(f.share))}, ${esc(partsLabel(member, state.settings.members))}</div>
           </div>
           ${adjRows ? `<div class="list" style="margin-bottom:16px">${adjRows}</div>` : ''}
           <div class="btn-row">
@@ -310,10 +340,62 @@ function openMember(memberId, month) {
   });
 }
 
+/* ---------------- Shared expense / extra income ---------------- */
+function openItem(month, kind, item) {
+  const expense = kind === 'expense';
+  openSheet({
+    title: item ? item.description : expense ? 'Shared expense' : 'Extra income',
+    body: `
+      <p class="sheet-lead">${expense ? 'Taken off' : 'Added to'} the total for <strong>${esc(formatMonth(month, 'long'))}</strong> before it is shared by the family.</p>
+      <label class="field"><span>Amount</span>
+        <div class="money-field"><span class="cur">EGP</span><input class="input" data-amount inputmode="decimal" autocomplete="off" placeholder="0" value="${esc(item ? amountInput(item.amount) : '')}" /></div>
+      </label>
+      <label class="field"><span>Description</span>
+        <input class="input" data-desc maxlength="80" autocomplete="off" value="${esc(item?.description || '')}" placeholder="${expense ? 'For example, electricity or repairs' : 'For example, parking fees'}" />
+      </label>
+      <div class="stack">
+        <button class="btn primary block" data-save>${item ? 'Save changes' : expense ? 'Add expense' : 'Add extra income'}</button>
+        ${item ? `<button class="btn danger block" data-remove>Remove ${expense ? 'expense' : 'extra income'}</button>` : ''}
+      </div>`,
+    onMount(api) {
+      const amt = api.q('[data-amount]');
+      liveAmount(amt);
+      if (!item) setTimeout(() => amt.focus(), 60);
+      api.q('[data-save]').addEventListener('click', async (e) => {
+        busy(e.currentTarget, true);
+        try {
+          await store.saveItem({
+            id: item?.id, month, kind, amount: amt.value, description: api.q('[data-desc]').value,
+          });
+          api.close();
+          toast(item ? 'Saved' : expense ? 'Expense added' : 'Extra income added');
+        } catch (err) {
+          busy(e.currentTarget, false);
+          toast(err.message, { error: true });
+        }
+      });
+      api.q('[data-remove]')?.addEventListener('click', async () => {
+        const ok = await confirmDialog({
+          title: `Remove ${item.description}?`, message: `EGP ${amount(item.amount)} for ${formatMonth(month, 'long')}.`, confirmText: 'Remove', destructive: true,
+        });
+        if (!ok) return;
+        await store.removeItem(item.id);
+        api.close();
+        toast('Removed', {
+          actionLabel: 'Undo',
+          onAction: () => store.saveItem({
+            month, kind, amount: item.amount, description: item.description,
+          }),
+        });
+      });
+    },
+  });
+}
+
 /* ---------------- WhatsApp image ---------------- */
 async function openShare(month) {
   const s = monthSummary(store.getState(), month);
-  if (!s.collected) return;
+  if (!s.paidTenants.length && !s.incomeItems.length && !s.expenseItems.length) return;
   let blob;
   try {
     blob = await renderMonthImage(s);

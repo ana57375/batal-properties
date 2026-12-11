@@ -82,13 +82,19 @@ export function imageFileName(month) {
   return `Rent ${formatMonth(month, 'long')}.png`;
 }
 
-/** Draws the summary and resolves with a PNG blob. */
+/**
+ * Draws the summary and resolves with a PNG blob.
+ * Extra income and shared expenses appear only when the month has them.
+ */
 export async function renderMonthImage(summary) {
   const paid = summary.paidTenants;
   const family = summary.family;
-  const tenantsH = 110 + paid.length * ROW + 24;
+  const items = [...summary.incomeItems, ...summary.expenseItems];
+  const hasItems = items.length > 0;
+  const tenantsH = paid.length ? 110 + paid.length * ROW + 24 : 0;
+  const itemsH = hasItems ? 24 + (paid.length ? ROW : 0) + items.length * ROW_SUB + 24 : 0;
   const familyH = 110 + family.reduce((h, f) => h + (f.added || f.deducted ? ROW_SUB : ROW), 0) + 24;
-  const H = 300 + tenantsH + 28 + 160 + 28 + familyH + 120;
+  const H = 290 + (tenantsH ? tenantsH + 28 : 0) + (itemsH ? itemsH + 28 : 0) + 160 + 28 + familyH + 120;
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -102,33 +108,64 @@ export async function renderMonthImage(summary) {
   text(ctx, 'Rental distribution', PAD, 120, { size: 32, weight: 600, color: C.accent });
   text(ctx, formatMonth(summary.month, 'long'), PAD, 214, { size: 84, weight: 700, max: W - PAD * 2 });
 
-  // Tenants who paid
   let y = 290;
   const cardW = W - PAD * 2;
-  ctx.fillStyle = C.card;
-  roundRect(ctx, PAD, y, cardW, tenantsH, 36);
-  ctx.fill();
-  text(ctx, 'Tenants who paid', PAD + CARD_PAD, y + 76, { size: 30, weight: 600, color: C.ink2 });
-  let ry = y + 110;
-  paid.forEach((t, i) => {
-    if (i > 0) {
-      ctx.fillStyle = C.line;
-      ctx.fillRect(PAD + CARD_PAD, ry, cardW - CARD_PAD * 2, 2);
-    }
-    setFont(ctx, 38, 600, NUM);
-    const aw = ctx.measureText(formatMoney(t.payment.amount, { currency: false })).width + 90;
-    text(ctx, t.property.name, PAD + CARD_PAD, ry + 60, { size: 36, weight: 500, max: cardW - CARD_PAD * 2 - aw - 24 });
-    money(ctx, t.payment.amount, W - PAD - CARD_PAD, ry + 60, { size: 38, weight: 600 });
-    ry += ROW;
-  });
+  const divider = (at) => {
+    ctx.fillStyle = C.line;
+    ctx.fillRect(PAD + CARD_PAD, at, cardW - CARD_PAD * 2, 2);
+  };
 
-  // Total
-  y += tenantsH + 28;
+  // Tenants who paid
+  let ry;
+  if (paid.length) {
+    ctx.fillStyle = C.card;
+    roundRect(ctx, PAD, y, cardW, tenantsH, 36);
+    ctx.fill();
+    text(ctx, 'Tenants who paid', PAD + CARD_PAD, y + 76, { size: 30, weight: 600, color: C.ink2 });
+    ry = y + 110;
+    paid.forEach((t, i) => {
+      if (i > 0) divider(ry);
+      setFont(ctx, 38, 600, NUM);
+      const aw = ctx.measureText(formatMoney(t.payment.amount, { currency: false })).width + 90;
+      text(ctx, t.property.name, PAD + CARD_PAD, ry + 60, { size: 36, weight: 500, max: cardW - CARD_PAD * 2 - aw - 24 });
+      money(ctx, t.payment.amount, W - PAD - CARD_PAD, ry + 60, { size: 38, weight: 600 });
+      ry += ROW;
+    });
+    y += tenantsH + 28;
+  }
+
+  // Rent received, extra income and shared expenses (only when the month has any)
+  if (hasItems) {
+    ctx.fillStyle = C.card;
+    roundRect(ctx, PAD, y, cardW, itemsH, 36);
+    ctx.fill();
+    ry = y + 24;
+    if (paid.length) {
+      text(ctx, 'Total rent received', PAD + CARD_PAD, ry + 60, { size: 36, weight: 600 });
+      money(ctx, summary.collected, W - PAD - CARD_PAD, ry + 60, { size: 38, weight: 700 });
+      ry += ROW;
+    }
+    items.forEach((item, i) => {
+      if (i > 0 || paid.length) divider(ry);
+      const income = item.kind === 'income';
+      const sign = income ? '+' : '−';
+      setFont(ctx, 38, 600, NUM);
+      const aw = ctx.measureText(`${sign}${formatMoney(item.amount, { currency: false })}`).width + 110;
+      text(ctx, item.description, PAD + CARD_PAD, ry + 54, { size: 36, weight: 500, max: cardW - CARD_PAD * 2 - aw - 24 });
+      text(ctx, income ? 'Extra income' : 'Shared expense', PAD + CARD_PAD, ry + 96, { size: 26, color: C.ink3 });
+      const w = money(ctx, item.amount, W - PAD - CARD_PAD, ry + 72, { size: 38, weight: 600 });
+      text(ctx, sign, W - PAD - CARD_PAD - w - 10, ry + 72, { size: 38, weight: 600, family: NUM, align: 'right' });
+      ry += ROW_SUB;
+    });
+    y += itemsH + 28;
+  }
+
+  // Total to share
   ctx.fillStyle = C.accent;
   roundRect(ctx, PAD, y, cardW, 160, 36);
   ctx.fill();
-  text(ctx, 'Total collected', PAD + CARD_PAD, y + 93, { size: 34, weight: 600, color: 'rgba(255,255,255,0.86)' });
-  money(ctx, summary.collected, W - PAD - CARD_PAD, y + 101, {
+  text(ctx, hasItems ? 'Net distributable income' : 'Total collected', PAD + CARD_PAD, y + 93, { size: 34, weight: 600, color: 'rgba(255,255,255,0.86)' });
+  money(ctx, hasItems ? summary.net : summary.collected, W - PAD - CARD_PAD, y + 101, {
     size: 64, weight: 700, color: C.onAccent, curColor: 'rgba(255,255,255,0.7)',
   });
 

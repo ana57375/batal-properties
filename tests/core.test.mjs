@@ -4,8 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import {
-  monthSummary, isDue, rentFor, nextDueMonth, monthSpan, partsLabel, DEFAULT_MEMBERS,
+  monthSummary, isDue, rentFor, nextDueMonth, monthSpan, partsLabel, DEFAULT_MEMBERS, increasedRent, propertyReminders, hasIncrease,
 } from '../js/core/calc.js';
+import { propertyCalendar } from '../js/core/ics.js';
+import { shareText } from '../js/views/calculator.js';
 import { convertLegacy } from '../js/core/legacy.js';
 import {
   buildBackup, readBackup, validateData, BACKUP_VERSION,
@@ -118,6 +120,62 @@ test('month span and labels', () => {
   assert.equal(formatMoney(1000050), 'EGP 10,000.50');
 });
 
+test('extra income and shared expenses come before shares; individual amounts after', () => {
+  const data = {
+    settings: { members },
+    properties: [prop('a', 'A', 3000000)],
+    payments: [pay('a', '2026-11', 3000000)],
+    adjustments: [
+      { id: '1', month: '2026-11', memberId: 'brother', amount: -100000, note: '' },
+      { id: '2', month: '2026-11', memberId: 'sister2', amount: 100000, note: '' },
+    ],
+    items: [
+      { id: 'i1', month: '2026-11', kind: 'income', amount: 300000, description: 'Parking' },
+      { id: 'e1', month: '2026-11', kind: 'expense', amount: 150000, description: 'Electricity' },
+      { id: 'e2', month: '2026-11', kind: 'expense', amount: 50000, description: 'Repairs' },
+      { id: 'e3', month: '2026-10', kind: 'expense', amount: 999900, description: 'Other month' },
+    ],
+  };
+  const s = monthSummary(data, '2026-11');
+  assert.equal(s.collected, 3000000);
+  assert.equal(s.income, 300000);
+  assert.equal(s.expenses, 200000);
+  assert.equal(s.net, 3100000);
+  assert.equal(s.family.reduce((x, f) => x + f.share, 0), s.net, 'shares reconcile to the net to the piaster');
+  assert.deepEqual(s.family.map((f) => f.share), [1033333, 1033333, 516667, 516667]);
+  assert.deepEqual(s.family.map((f) => f.final), [1033333, 933333, 516667, 616667]);
+  assert.equal(s.difference, 0);
+  assert.equal(monthSummary(data, '2026-10').net, -999900);
+  const unbalanced = monthSummary({ ...data, adjustments: [data.adjustments[0]] }, '2026-11');
+  assert.equal(unbalanced.difference, -100000);
+});
+
+test('rent increase: percent or fixed, rounded to the pound; reminders 30 days ahead', () => {
+  assert.equal(increasedRent(1000000, { type: 'percent', value: 1000 }), 1100000);
+  assert.equal(increasedRent(855000, { type: 'percent', value: 750 }), 919100);
+  assert.equal(increasedRent(800000, { type: 'fixed', value: 50000 }), 850000);
+  const p = prop('a', 'Ahmed Shop', 1000000, { contractStart: '2026-01-01', contractEnd: '2027-01-05', increase: { type: 'percent', value: 1000, nextDate: '2027-01-01' } });
+  const q = prop('b', 'Far', 1000000, { contractEnd: '2028-01-01', increase: { type: 'fixed', value: 10000, nextDate: '2027-06-01' } });
+  const old = prop('c', 'Stopped', 1000000, { endMonth: '2026-10', contractEnd: '2026-11-01' });
+  assert.ok(hasIncrease(p));
+  const r = propertyReminders([p, q, old], '2026-12-11');
+  assert.deepEqual(r.map((x) => [x.kind, x.property.id, x.days]), [['increase', 'a', 21], ['contract', 'a', 25]]);
+  assert.deepEqual(propertyReminders([p], '2026-11-20').length, 0);
+  assert.deepEqual(propertyReminders([p], '2027-01-10').map((x) => x.days), [-9, -5]);
+  const ics = propertyCalendar(p, new Date('2026-12-11T10:00:00Z'));
+  assert.match(ics, /DTSTART;VALUE=DATE:20270105/);
+  assert.match(ics, /RRULE:FREQ=YEARLY;UNTIL=20270105/);
+  assert.equal((ics.match(/BEGIN:VALARM/g) || []).length, 4);
+  assert.equal(propertyCalendar(prop('d', 'None', 1)), null);
+});
+
+test('inheritance calculator text uses the family names and parts', () => {
+  assert.equal(shareText(members, 10000000), [
+    'Inheritance calculation', 'Amount: EGP 100,000', '',
+    'Batal (2/6): EGP 33,333.33', 'Omar (2/6): EGP 33,333.33', 'Mona (1/6): EGP 16,666.67', 'Sara (1/6): EGP 16,666.67',
+  ].join('\n'));
+});
+
 const oldData = () => ({
   settings: {
     setupComplete: true,
@@ -131,6 +189,7 @@ const oldData = () => ({
   properties: [
     {
       id: 'p1', name: 'Maadi Flat', tenant: { name: 'Mr Adel', phone: '0100' }, trackingStart: '2026-10', rentHistory: [{ effectiveFrom: '2026-10', amount: 1000000 }, { effectiveFrom: '2027-01', amount: 1100000 }], createdAt: '2026-10-01T00:00:00Z',
+      contractStart: '2025-10-01', contractEnd: '2027-09-30', increase: { type: 'percent', value: 1000, nextDate: '2027-10-01', mode: 'manual' },
     },
     {
       id: 'p2', name: 'Shop', frequency: 3, periodStart: '2026-12', trackingStart: '2026-12', dueTiming: 'start', rentHistory: [{ effectiveFrom: '2026-12', amount: 3000000 }], createdAt: '2026-10-02T00:00:00Z',
@@ -161,6 +220,8 @@ test('upgrade from the earlier version keeps properties, payments and adjustment
   assert.equal(p1.tenant, 'Mr Adel');
   assert.equal(p1.every, 1);
   assert.equal(rentFor(p1, '2027-01'), 1100000);
+  assert.equal(p1.contractEnd, '2027-09-30');
+  assert.deepEqual(p1.increase, { type: 'percent', value: 1000, nextDate: '2027-10-01' });
   const p2 = c.properties.find((p) => p.id === 'p2');
   assert.equal(p2.every, 3);
   assert.equal(p2.startMonth, '2026-12');
@@ -193,6 +254,13 @@ test('backups: round trip, tamper detection, password, and earlier-version files
   const text = JSON.stringify(backup);
   const back = await readBackup(text, { today: '2026-12-11' });
   assert.deepEqual(back.data.payments, state.payments);
+  assert.deepEqual(back.data.items, []);
+
+  const withItems = await buildBackup({ ...state, items: [{ id: 'e1', month: '2026-11', kind: 'expense', amount: 5000, description: 'Bulbs' }] });
+  assert.equal((await readBackup(JSON.stringify(withItems), { today: '2026-12-11' })).data.items.length, 1);
+  const v3data = { settings: { members }, properties: state.properties, payments: state.payments, adjustments: [] };
+  const v3 = { format: 'batal-properties-backup', version: 3, data: v3data, checksum: { value: await sha256Hex(canonicalJSON(v3data)) } };
+  assert.deepEqual((await readBackup(JSON.stringify(v3), { today: '2026-12-11' })).data.items, [], 'backups from version 2.0 still restore');
 
   const tampered = JSON.parse(text);
   tampered.data.payments[0].amount = 1;

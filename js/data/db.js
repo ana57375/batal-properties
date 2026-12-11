@@ -1,7 +1,7 @@
 // Small promise wrapper around IndexedDB. Everything stays on this device.
 const DB_NAME = 'batal-properties-simple';
-const DB_VERSION = 1;
-export const STORES = ['properties', 'payments', 'adjustments', 'kv'];
+const DB_VERSION = 2;
+export const STORES = ['properties', 'payments', 'adjustments', 'items', 'kv'];
 
 let dbPromise = null;
 
@@ -22,7 +22,8 @@ export function openDB() {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      for (const name of ['properties', 'payments', 'adjustments']) {
+      // v2 adds 'items': shared expenses and extra income for a month.
+      for (const name of ['properties', 'payments', 'adjustments', 'items']) {
         if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
       }
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'key' });

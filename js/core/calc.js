@@ -1,8 +1,8 @@
 // Pure calculations for the monthly view. No storage, no DOM.
 // Money is always in integer piasters (1 EGP = 100), so totals and shares add up exactly.
-import { splitByWeights, formatParts } from './money.js';
+import { splitByWeights, formatParts, applyBasisPoints } from './money.js';
 import {
-  addMonths, monthDiff, monthOf, isMonthKey,
+  addMonths, monthDiff, monthOf, isMonthKey, isISODate, diffDays,
 } from './dates.js';
 
 export const SCHEDULES = [
@@ -80,12 +80,15 @@ export function memberName(member) {
 }
 
 /**
- * Everything shown for one rental month.
- * Shares are calculated on the rent actually collected for that month.
- * Each person's amount = share + added − deducted.
+ * Everything shown for one rental month, in this order:
+ *   rent received + extra income − shared expenses = net distributable income
+ *   each person's share = net × their parts (exact to the piaster)
+ *   each person's amount = share + added − deducted
  */
 export function monthSummary(data, month) {
-  const { properties = [], payments = [], adjustments = [], settings } = data;
+  const {
+    properties = [], payments = [], adjustments = [], items = [], settings,
+  } = data;
   const members = settings?.members || [];
   const monthPayments = new Map(payments.filter((p) => p.month === month).map((p) => [p.propertyId, p]));
 
@@ -108,7 +111,13 @@ export function monthSummary(data, month) {
   const expected = tenants.reduce((s, t) => s + t.expected, 0);
   const left = tenants.reduce((s, t) => s + t.left, 0);
   const dueTenants = tenants.filter((t) => t.due);
-  const shares = splitByWeights(collected, members.map((m) => m.weight || 0));
+  const monthItems = items.filter((i) => i.month === month);
+  const incomeItems = monthItems.filter((i) => i.kind === 'income');
+  const expenseItems = monthItems.filter((i) => i.kind === 'expense');
+  const income = incomeItems.reduce((s, i) => s + i.amount, 0);
+  const expenses = expenseItems.reduce((s, i) => s + i.amount, 0);
+  const net = collected + income - expenses;
+  const shares = splitByWeights(net, members.map((m) => m.weight || 0));
   const monthAdjustments = adjustments.filter((a) => a.month === month);
 
   const family = members.map((member, i) => {
@@ -127,6 +136,11 @@ export function monthSummary(data, month) {
     paidTenants: tenants.filter((t) => t.payment),
     notDue,
     collected,
+    incomeItems,
+    expenseItems,
+    income,
+    expenses,
+    net,
     expected,
     left,
     dueCount: dueTenants.length,
@@ -134,7 +148,7 @@ export function monthSummary(data, month) {
     family,
     familyTotal,
     // Positive: more was added than deducted; negative: deducted money not given to anyone.
-    difference: familyTotal - collected,
+    difference: familyTotal - net,
   };
 }
 
@@ -145,9 +159,47 @@ export function monthSpan(data, today) {
     ...(data.properties || []).map((p) => p.startMonth),
     ...(data.payments || []).map((p) => p.month),
     ...(data.adjustments || []).map((a) => a.month),
+    ...(data.items || []).map((i) => i.month),
   ].filter(isMonthKey);
   const first = starts.length ? starts.reduce((a, b) => (a < b ? a : b)) : current;
   const lastData = starts.length ? starts.reduce((a, b) => (a > b ? a : b)) : current;
   const last = lastData > current ? lastData : current;
   return { first: first < current ? first : current, last };
+}
+
+/* ---------------- Contract and rent increases ---------------- */
+
+/** New rent after an increase, rounded to the nearest pound. */
+export function increasedRent(rent, increase) {
+  if (!increase || !increase.value) return rent;
+  const raw = increase.type === 'percent' ? rent + applyBasisPoints(rent, increase.value) : rent + increase.value;
+  return Math.round(raw / 100) * 100;
+}
+
+export function hasIncrease(property) {
+  const inc = property?.increase;
+  return !!(inc && (inc.type === 'percent' || inc.type === 'fixed') && inc.value > 0 && isISODate(inc.nextDate));
+}
+
+export const REMINDER_DAYS = 30;
+
+/**
+ * Reminders for the properties still being tracked:
+ * rent increases due within 30 days (or overdue) and contracts ending within 30 days (or ended).
+ */
+export function propertyReminders(properties, today) {
+  const current = monthOf(today);
+  const out = [];
+  for (const p of properties) {
+    if (p.endMonth && p.endMonth < current) continue;
+    if (hasIncrease(p)) {
+      const days = diffDays(today, p.increase.nextDate);
+      if (days <= REMINDER_DAYS) out.push({ kind: 'increase', property: p, date: p.increase.nextDate, days });
+    }
+    if (isISODate(p.contractEnd)) {
+      const days = diffDays(today, p.contractEnd);
+      if (days <= REMINDER_DAYS) out.push({ kind: 'contract', property: p, date: p.contractEnd, days });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
 }

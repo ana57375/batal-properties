@@ -40,6 +40,7 @@
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -162,6 +163,43 @@ button.row:active { background: var(--accent-soft); }
 }
 .notice.calm { background: var(--accent-soft); color: var(--accent); }
 .foot-note { color: var(--ink-3); font-size: 14px; margin: 10px 4px 0; }
+.row-sub.due { color: var(--amber); font-weight: 600; }
+.section-sub { margin: -4px 4px 10px; color: var(--ink-2); font-size: 15px; }
+.section-sub strong { color: var(--ink); font-weight: 600; font-family: var(--num); }
+.inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.inline-actions .btn .ic { width: 17px; height: 17px; }
+
+/* ---------- Reminders ---------- */
+.reminders { margin: -6px 0 22px; border-radius: 16px; background: var(--amber-soft); overflow: hidden; }
+.reminder {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; padding: 11px 14px;
+  color: var(--amber);
+  font-size: 14.5px; text-align: left; line-height: 1.35;
+  position: relative;
+}
+.reminder + .reminder::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; border-top: 1px solid color-mix(in srgb, var(--amber) 18%, transparent); }
+.reminder strong { font-weight: 650; }
+.reminder .ic { width: 16px; height: 16px; flex: none; }
+.reminder:active { opacity: 0.7; }
+
+/* ---------- Folded section (property contract) ---------- */
+.disclosure {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; min-height: 52px; padding: 0 14px; margin: 6px 0 14px;
+  border-radius: 13px; background: var(--surface); border: 1px solid var(--line);
+  text-align: left;
+}
+.disclosure-title { flex: 1; font-weight: 600; }
+.disclosure-sum { color: var(--ink-3); font-size: 14.5px; }
+.disclosure .ic { width: 18px; height: 18px; color: var(--ink-3); transition: transform 0.2s; }
+.disclosure[aria-expanded="true"] .ic { transform: rotate(180deg); }
+.two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.two-col > * { min-width: 0; }
+.two-col .input { min-width: 0; max-width: 100%; }
+.two-col input[type="date"].input { padding-left: 12px; padding-right: 10px; }
+.money-field.suffix .cur { left: auto; right: 16px; }
+.money-field.suffix .input { padding-left: 14px; padding-right: 40px; }
 
 /* ---------- Buttons ---------- */
 .btn {
